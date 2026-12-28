@@ -7,6 +7,26 @@ import discord
 from discord.ext import commands
 
 
+BLOCKED_WORDS = (
+    "drm",
+    "preview",
+    "snippet",
+    "teaser",
+    "trailer",
+    "reaction",
+    "podcast",
+    "mixtape",
+    "dj set",
+    "full album",
+)
+
+BLOCKED_URL_PARTS = (
+    "/sets/",
+    "/albums/",
+    "/playlists/",
+)
+
+
 def load_opus():
     if discord.opus.is_loaded():
         return True
@@ -23,7 +43,23 @@ def load_opus():
     return False
 
 
-def _run_sc_search(query: str, limit: int = 15):
+def _is_song_item(item: dict) -> bool:
+    url = (item.get("webpage_url") or item.get("url") or "").lower()
+    if not url or any(p in url for p in BLOCKED_URL_PARTS):
+        return False
+
+    title = (item.get("title") or "").lower()
+    if any(w in title for w in BLOCKED_WORDS):
+        return False
+
+    duration = item.get("duration")
+    if isinstance(duration, (int, float)) and duration > 720:
+        return False
+
+    return True
+
+
+def _run_sc_search(query: str, limit: int = 20):
     p = subprocess.run(
         [
             "yt-dlp",
@@ -44,7 +80,7 @@ def _run_sc_search(query: str, limit: int = 15):
     results = []
     seen_urls = set()
     for item in data.get("entries") or []:
-        if not item:
+        if not item or not _is_song_item(item):
             continue
         url = item.get("webpage_url") or item.get("url")
         if not url or url in seen_urls:
@@ -66,7 +102,6 @@ def soundcloud_search(query: str):
     q = query.strip()
     variants = [q]
     q_low = q.lower()
-    # توسيع ذكي للبحث العام عبر اللهجات واللغات دون تقييد صارم
     if any(k in q_low for k in ("سوداني", "sudan", "حقيبة", "تمبور")):
         variants.append(f"{q} sudanese")
     elif any(k in q_low for k in ("مصري", "مهرجان", "شعبي")):
@@ -79,7 +114,7 @@ def soundcloud_search(query: str):
     last_err = None
     for v in variants:
         try:
-            items = _run_sc_search(v, limit=15)
+            items = _run_sc_search(v, limit=20)
             for it in items:
                 if it["url"] not in seen:
                     seen.add(it["url"])
@@ -96,13 +131,22 @@ def soundcloud_search(query: str):
 
 def resolve_stream(url: str):
     p = subprocess.run(
-        ["yt-dlp", "-f", "bestaudio/best", "-g", "--no-playlist", url],
+        [
+            "yt-dlp",
+            "-f",
+            "bestaudio[protocol!*=m3u8]/bestaudio/best",
+            "-g",
+            "--no-playlist",
+            "--no-warnings",
+            url,
+        ],
         capture_output=True,
         text=True,
         timeout=45,
     )
-    if p.returncode != 0 or not p.stdout.strip():
-        raise RuntimeError((p.stderr or "Could not resolve audio stream")[-500:])
+    err = (p.stderr or "").strip()
+    if "DRM protected" in err or p.returncode != 0 or not p.stdout.strip():
+        raise RuntimeError((err or "Could not resolve audio stream")[-500:])
     return p.stdout.strip().splitlines()[0]
 
 
@@ -215,7 +259,14 @@ class MusicBot(commands.Bot):
             except Exception:
                 pass
 
-    async def render_panel(self, guild_id: int, text_channel=None, voice_channel=None, note=None, delete_old: bool = True):
+    async def render_panel(
+        self,
+        guild_id: int,
+        text_channel=None,
+        voice_channel=None,
+        note=None,
+        delete_old: bool = True,
+    ):
         state = self.players.setdefault(guild_id, new_state())
         guild = self.get_guild(guild_id)
         if not guild:
@@ -363,7 +414,11 @@ class MusicBot(commands.Bot):
             print(f"[PLAYING] {item['title']}", flush=True)
             await self.render_panel(guild_id, delete_old=True)
         except Exception as exc:
-            print(f"[PLAY ERROR] {exc}", flush=True)
+            err_msg = str(exc)
+            if "DRM protected" in err_msg:
+                print(f"[SKIP DRM] {item['title']} | {item['url']}", flush=True)
+            else:
+                print(f"[PLAY ERROR] {exc}", flush=True)
             state["current"] = None
             await self.play_next(guild_id)
 
@@ -386,9 +441,8 @@ class MusicBot(commands.Bot):
     async def replace_search_queue(self, guild_id, query, text_channel=None, voice_channel=None):
         results = await asyncio.to_thread(soundcloud_search, query)
         if not results:
-            raise RuntimeError("لم أجد نتائج في SoundCloud.")
+            raise RuntimeError("لم أجد نتائج صوتية مناسبة في SoundCloud.")
         state = self.players.setdefault(guild_id, new_state())
-        # مسح القائمة السابقة بالكامل واستبدالها بنتائج البحث الجديد
         state["queue"] = list(results)
         if text_channel is not None:
             state["panel_text_channel_id"] = text_channel.id
@@ -402,8 +456,7 @@ class MusicBot(commands.Bot):
             flush=True,
         )
         if guild and guild.voice_client:
-            first_item = state["queue"].pop(0)
-            await self.play_item(guild_id, first_item)
+            await self.play_next(guild_id)
         else:
             await self.render_panel(guild_id, delete_old=True)
         return results
