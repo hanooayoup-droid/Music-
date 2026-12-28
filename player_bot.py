@@ -1,4 +1,5 @@
 import asyncio
+import ctypes.util
 import json
 import os
 import discord
@@ -28,6 +29,28 @@ guild_loops: dict[int, bool] = {}
 guild_panels: dict[int, discord.Message] = {}
 guild_panel_targets: dict[int, tuple[int, int]] = {}
 bus_listener_task: asyncio.Task | None = None
+
+
+def ensure_opus_loaded():
+    if discord.opus.is_loaded():
+        return True
+    candidates = [
+        "libopus.so.0",
+        "libopus.so",
+        ctypes.util.find_library("opus"),
+    ]
+    for name in candidates:
+        if not name:
+            continue
+        try:
+            discord.opus.load_opus(name)
+            if discord.opus.is_loaded():
+                print(f"[Opus] Loaded: {name}", flush=True)
+                return True
+        except Exception:
+            continue
+    print("[Opus] Warning: libopus not found in system libraries", flush=True)
+    return False
 
 
 async def safe_reply(interaction: discord.Interaction, text: str, ephemeral: bool = True):
@@ -190,6 +213,7 @@ async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.
     if guild_loops.get(guild.id, False):
         q.append(track)
 
+    ensure_opus_loaded()
     src = discord.FFmpegPCMAudio(track["url"], **FFMPEG_OPTIONS)
 
     def _after(err):
@@ -215,6 +239,7 @@ async def enqueue_and_play(guild: discord.Guild, vc: discord.VoiceChannel, tc: d
 
 
 async def child_join(guild: discord.Guild, vc: discord.VoiceChannel, fallback_tc: discord.abc.Messageable):
+    ensure_opus_loaded()
     client_vc = guild.voice_client
     if client_vc and client_vc.is_connected():
         if client_vc.channel.id != vc.id:
@@ -395,6 +420,7 @@ async def play_cmd(ctx: commands.Context, *, query: str):
 @bot.event
 async def on_ready():
     global bus_listener_task
+    ensure_opus_loaded()
     bot.add_view(EntryView())
     if BOT_ROLE == "child":
         if not auto_refresh.is_running():
