@@ -2,6 +2,7 @@ import asyncio
 import ctypes
 import ctypes.util
 import glob
+import importlib.util
 import json
 import os
 import subprocess
@@ -78,6 +79,17 @@ def ensure_opus_loaded() -> bool:
         print("[Opus] Warning: libopus not found in system libraries", flush=True)
         _opus_logged = True
     return False
+
+
+def log_voice_diagnostics():
+    has_nacl = importlib.util.find_spec("nacl") is not None
+    has_davey = importlib.util.find_spec("davey") is not None
+    opus_ok = ensure_opus_loaded()
+    print(
+        f"[VoiceDiag] discord={discord.__version__} yt_dlp={yt_dlp.version.__version__} "
+        f"opus={opus_ok} nacl={has_nacl} davey={has_davey}",
+        flush=True,
+    )
 
 
 def build_pcm_source(stream_url: str) -> discord.AudioSource:
@@ -245,7 +257,7 @@ def _extract_soundcloud_sync(query: str) -> dict:
 
     lower = clean.lower().split("?", 1)[0]
     if is_url and "soundcloud.com" not in lower and lower.endswith(DIRECT_AUDIO_EXTS):
-        print(f"[Stream] kind=direct_file title=مقطع صوتي مباشر", flush=True)
+        print("[Stream] kind=direct_file title=مقطع صوتي مباشر", flush=True)
         return {"title": "مقطع صوتي مباشر", "url": clean}
 
     base_opts = {
@@ -588,7 +600,7 @@ async def play_cmd(ctx: commands.Context, *, query: str):
 @bot.event
 async def on_ready():
     global bus_listener_task
-    ensure_opus_loaded()
+    log_voice_diagnostics()
     bot.add_view(EntryView())
     if BOT_ROLE == "child":
         if not auto_refresh.is_running():
