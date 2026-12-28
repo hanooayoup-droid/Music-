@@ -164,7 +164,12 @@ async def child_join(guild: discord.Guild, vc: discord.VoiceChannel, fallback_tc
         if client_vc.channel.id != vc.id:
             await client_vc.move_to(vc)
     else:
-        await vc.connect(reconnect=True, self_deaf=True)
+        client_vc = await vc.connect(reconnect=True)
+
+    try:
+        await guild.change_voice_state(channel=vc, self_deaf=True, self_mute=False)
+    except Exception:
+        pass
 
     guild_queues.setdefault(guild.id, [])
     tc = vc if vc.permissions_for(guild.me).send_messages else fallback_tc
