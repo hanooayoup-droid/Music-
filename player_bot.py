@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import shutil
 import discord
 from discord.ext import commands, tasks
 import yt_dlp
@@ -17,18 +18,10 @@ BOT_INDEX = int(os.environ.get("BOT_INDEX", "0") or "0")
 DISPATCH_HOST = os.environ.get("DISPATCH_HOST", "127.0.0.1")
 DISPATCH_PORT = int(os.environ.get("DISPATCH_PORT", "49152"))
 
-YTDL_OPTS = {
-    "format": "bestaudio/best",
-    "noplaylist": True,
-    "quiet": True,
-    "default_search": "ytsearch",
-    "source_address": "0.0.0.0",
-}
 FFMPEG_OPTIONS = {
     "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin",
     "options": "-vn -af loudnorm=I=-14:TP=-1.5:LRA=11",
 }
-ytdl = yt_dlp.YoutubeDL(YTDL_OPTS)
 
 guild_queues: dict[int, list[dict]] = {}
 guild_current: dict[int, dict | None] = {}
@@ -36,6 +29,18 @@ guild_loops: dict[int, bool] = {}
 guild_panels: dict[int, discord.Message] = {}
 guild_panel_targets: dict[int, tuple[int, int]] = {}
 bus_listener_task: asyncio.Task | None = None
+
+
+def detect_js_runtimes() -> dict | None:
+    runtimes = {}
+    for name in ("deno", "node", "bun"):
+        path = shutil.which(name)
+        if path:
+            runtimes[name] = {"path": path}
+    return runtimes or None
+
+
+JS_RUNTIMES = detect_js_runtimes()
 
 
 async def safe_reply(interaction: discord.Interaction, text: str, ephemeral: bool = True):
@@ -92,12 +97,56 @@ async def child_bus_listener():
             await asyncio.sleep(2)
 
 
+def _extract_sync(query: str) -> dict:
+    is_url = query.startswith(("http://", "https://"))
+    candidates = [query] if is_url else [f"ytsearch5:{query}", f"scsearch5:{query}"]
+
+    client_profiles = [
+        ["android", "ios"],
+        ["tv_embedded", "web"],
+        None,
+    ]
+
+    last_error = None
+    for target in candidates:
+        for clients in client_profiles:
+            opts = {
+                "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "source_address": "0.0.0.0",
+            }
+            if JS_RUNTIMES:
+                opts["js_runtimes"] = JS_RUNTIMES
+            if clients:
+                opts["extractor_args"] = {"youtube": {"player_client": clients}}
+
+            try:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    data = ydl.extract_info(target, download=False)
+                if not data:
+                    continue
+                if "entries" in data:
+                    entries = [e for e in (data.get("entries") or []) if e and e.get("url")]
+                    if not entries:
+                        continue
+                    data = entries[0]
+                if data.get("url"):
+                    return {
+                        "title": data.get("title", "مقطع صوتي"),
+                        "url": data["url"],
+                    }
+            except Exception as exc:
+                last_error = exc
+                continue
+
+    raise RuntimeError(str(last_error) if last_error else "تعذر استخراج رابط الصوت.")
+
+
 async def fetch_audio(query: str) -> dict:
     loop = asyncio.get_running_loop()
-    data = await loop.run_in_executor(None, lambda: ytdl.extract_info(query, download=False))
-    if "entries" in data and data["entries"]:
-        data = data["entries"][0]
-    return {"title": data.get("title", "مقطع صوتي"), "url": data["url"]}
+    return await loop.run_in_executor(None, lambda: _extract_sync(query.strip()))
 
 
 def build_embed(guild: discord.Guild, vc: discord.VoiceChannel) -> discord.Embed:
@@ -213,11 +262,11 @@ async def auto_refresh():
 
 class SearchModal(discord.ui.Modal):
     def __init__(self, vc: discord.VoiceChannel):
-        super().__init__(title="بحث وتشغيل أغنية")
+        super().__init__(title="بحث وتشغيل")
         self.vc = vc
         self.query_input = discord.ui.InputText(
-            label="اسم الأغنية أو الرابط",
-            placeholder="مثال: سودانيات أو رابط يوتيوب",
+            label="اسم المقطع أو رابط مباشر",
+            placeholder="اكتب اسم المقطع أو رابط يوتيوب/ساوندكلاود",
             required=True,
         )
         self.add_item(self.query_input)
@@ -225,7 +274,7 @@ class SearchModal(discord.ui.Modal):
     async def callback(self, interaction: discord.Interaction):
         query = self.query_input.value.strip()
         if not query:
-            return await safe_reply(interaction, "اكتب اسم الأغنية أولاً.")
+            return await safe_reply(interaction, "اكتب اسم المقطع أولاً.")
 
         member = interaction.user
         target_vc = (
@@ -236,9 +285,10 @@ class SearchModal(discord.ui.Modal):
         await interaction.response.defer(ephemeral=True)
         try:
             title = await enqueue_and_play(interaction.guild, target_vc, interaction.channel, query)
-            await interaction.followup.send(f"تمت إضافة وتشغيل: **{title}**", ephemeral=True)
+            await interaction.followup.send(f"تم التشغيل: **{title}**", ephemeral=True)
         except Exception as e:
-            await interaction.followup.send(f"تعذر التشغيل: {e}", ephemeral=True)
+            print(f"[Search Error] {e}")
+            await interaction.followup.send(f"تعذر التشغيل: {str(e)[:180]}", ephemeral=True)
 
 
 class ControlView(discord.ui.View):
@@ -246,11 +296,11 @@ class ControlView(discord.ui.View):
         super().__init__(timeout=None)
         self.vc = vc
 
-    @discord.ui.button(label="بحث", style=discord.ButtonStyle.success, emoji="🔍")
+    @discord.ui.button(label="بحث", style=discord.ButtonStyle.success)
     async def search_btn(self, button: discord.ui.Button, interaction: discord.Interaction):
         await interaction.response.send_modal(SearchModal(self.vc))
 
-    @discord.ui.button(label="إيقاف/استئناف", style=discord.ButtonStyle.secondary, emoji="⏯️")
+    @discord.ui.button(label="إيقاف / استئناف", style=discord.ButtonStyle.secondary)
     async def pause_resume(self, button: discord.ui.Button, interaction: discord.Interaction):
         client_vc = interaction.guild.voice_client
         if not client_vc:
@@ -266,7 +316,7 @@ class ControlView(discord.ui.View):
         if interaction.channel:
             await refresh_panel(interaction.guild, self.vc, interaction.channel)
 
-    @discord.ui.button(label="تخطي", style=discord.ButtonStyle.primary, emoji="⏭️")
+    @discord.ui.button(label="تخطي", style=discord.ButtonStyle.primary)
     async def skip(self, button: discord.ui.Button, interaction: discord.Interaction):
         client_vc = interaction.guild.voice_client
         if client_vc and (client_vc.is_playing() or client_vc.is_paused()):
@@ -275,13 +325,13 @@ class ControlView(discord.ui.View):
         else:
             await safe_reply(interaction, "لا يوجد مقطع.")
 
-    @discord.ui.button(label="تكرار", style=discord.ButtonStyle.secondary, emoji="🔁")
+    @discord.ui.button(label="تكرار", style=discord.ButtonStyle.secondary)
     async def toggle_loop(self, button: discord.ui.Button, interaction: discord.Interaction):
         gid = interaction.guild.id
         guild_loops[gid] = not guild_loops.get(gid, False)
         await safe_reply(interaction, f"التكرار: **{'مفعّل' if guild_loops[gid] else 'متوقف'}**")
 
-    @discord.ui.button(label="مغادرة", style=discord.ButtonStyle.danger, emoji="⏏️")
+    @discord.ui.button(label="مغادرة", style=discord.ButtonStyle.danger)
     async def leave(self, button: discord.ui.Button, interaction: discord.Interaction):
         gid = interaction.guild.id
         guild_queues[gid] = []
@@ -302,7 +352,7 @@ class EntryView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="إدخال", style=discord.ButtonStyle.success, custom_id="voice_join_btn", emoji="🎧")
+    @discord.ui.button(label="إدخال", style=discord.ButtonStyle.success, custom_id="voice_join_btn")
     async def join_btn(self, button: discord.ui.Button, interaction: discord.Interaction):
         if BOT_ROLE != "parent":
             return
@@ -323,7 +373,7 @@ class EntryView(discord.ui.View):
             if res.get("ok"):
                 await safe_reply(interaction, f"دخل المشغّل #{res.get('child')} إلى {vc.mention}.")
             else:
-                await safe_reply(interaction, f"تعذر الاستدعاء ({res.get('reason')}). تأكد من إضافة BOT_TOKEN_2.")
+                await safe_reply(interaction, f"تعذر الاستدعاء ({res.get('reason')}).")
         except Exception as e:
             await safe_reply(interaction, f"خطأ في الربط الداخلي: {e}")
 
@@ -332,7 +382,7 @@ class EntryView(discord.ui.View):
 async def panel_cmd(ctx: commands.Context):
     if BOT_ROLE != "parent":
         return
-    emb = discord.Embed(title="لوحة الميوزك", description="اضغط **إدخال** ليدخل بوت صوتي إلى رومك.", color=0x1F1F22)
+    emb = discord.Embed(title="لوحة الميوزك", description="اضغط إدخال ليدخل بوت صوتي إلى رومك.", color=0x1F1F22)
     await ctx.send(embed=emb, view=EntryView())
 
 
@@ -343,8 +393,11 @@ async def play_cmd(ctx: commands.Context, *, query: str):
     if not ctx.author.voice or not ctx.author.voice.channel:
         return await ctx.reply("ادخل روم صوتي أولاً.")
     vc = ctx.author.voice.channel
-    title = await enqueue_and_play(ctx.guild, vc, ctx.channel, query)
-    await ctx.reply(f"تمت إضافة **{title}** إلى القائمة.", mention_author=False)
+    try:
+        title = await enqueue_and_play(ctx.guild, vc, ctx.channel, query)
+        await ctx.reply(f"تمت إضافة **{title}** إلى القائمة.", mention_author=False)
+    except Exception as e:
+        await ctx.reply(f"تعذر التشغيل: {str(e)[:180]}", mention_author=False)
 
 
 @bot.event
@@ -356,7 +409,7 @@ async def on_ready():
             auto_refresh.start()
         if bus_listener_task is None or bus_listener_task.done():
             bus_listener_task = bot.loop.create_task(child_bus_listener())
-    print(f"Ready: {bot.user} | role={BOT_ROLE} | idx={BOT_INDEX}")
+    print(f"Ready: {bot.user} | role={BOT_ROLE} | idx={BOT_INDEX} | js={list(JS_RUNTIMES.keys()) if JS_RUNTIMES else 'none'}")
 
 
 bot.run(os.environ["DISCORD_BOT_TOKEN"])
