@@ -21,8 +21,12 @@ DISPATCH_HOST = os.environ.get("DISPATCH_HOST", "127.0.0.1")
 DISPATCH_PORT = int(os.environ.get("DISPATCH_PORT", "49152"))
 
 FFMPEG_OPTIONS = {
-    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin",
-    "options": "-vn -af loudnorm=I=-14:TP=-1.5:LRA=11",
+    "before_options": (
+        "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
+        "-nostdin -user_agent \"Mozilla/5.0\" "
+        "-headers \"Referer: https://soundcloud.com/\\r\\nOrigin: https://soundcloud.com\\r\\n\""
+    ),
+    "options": "-vn -ar 48000 -ac 2 -loglevel warning",
 }
 
 guild_queues: dict[int, list[dict]] = {}
@@ -134,21 +138,40 @@ async def child_bus_listener():
             await asyncio.sleep(2)
 
 
-def _pick_stream_url(info: dict | None) -> str | None:
+def _pick_stream_url(info: dict | None) -> tuple[str | None, str]:
     if not info:
-        return None
-    if info.get("url"):
-        return info["url"]
+        return None, "none"
+
     formats = info.get("formats") or []
-    for fmt in reversed(formats):
+    progressive_candidates = []
+    hls_candidates = []
+
+    for fmt in formats:
         url = fmt.get("url")
-        protocol = (fmt.get("protocol") or "").lower()
-        if url and fmt.get("acodec") != "none" and "m3u8" not in protocol:
-            return url
-    for fmt in reversed(formats):
-        if fmt.get("url"):
-            return fmt["url"]
-    return None
+        if not url or fmt.get("acodec") == "none":
+            continue
+        proto = (fmt.get("protocol") or "").lower()
+        fmt_id = (fmt.get("format_id") or "").lower()
+        if "preview" in fmt_id:
+            continue
+        if "http" in proto and "m3u8" not in proto:
+            progressive_candidates.append((fmt.get("abr") or 0, url, proto))
+        elif "m3u8" in proto:
+            hls_candidates.append((fmt.get("abr") or 0, url, proto))
+
+    if progressive_candidates:
+        progressive_candidates.sort(key=lambda x: x[0], reverse=True)
+        _, best_url, proto = progressive_candidates[0]
+        return best_url, f"progressive:{proto}"
+
+    if hls_candidates:
+        hls_candidates.sort(key=lambda x: x[0], reverse=True)
+        _, best_url, proto = hls_candidates[0]
+        return best_url, f"hls:{proto}"
+
+    if info.get("url"):
+        return info["url"], "direct"
+    return None, "none"
 
 
 def _extract_soundcloud_sync(query: str) -> dict:
@@ -169,9 +192,10 @@ def _extract_soundcloud_sync(query: str) -> dict:
     with yt_dlp.YoutubeDL(base_opts) as ydl:
         if is_url:
             data = ydl.extract_info(clean, download=False)
-            url = _pick_stream_url(data)
+            url, kind = _pick_stream_url(data)
             if not url:
                 raise RuntimeError("تعذر استخراج رابط الصوت من الرابط المباشر.")
+            print(f"[Stream] kind={kind} title={(data or {}).get('title')}", flush=True)
             return {
                 "title": (data or {}).get("title") or "مقطع صوتي",
                 "url": url,
@@ -192,12 +216,14 @@ def _extract_soundcloud_sync(query: str) -> dict:
                 continue
             try:
                 info = ydl.extract_info(candidate, download=False)
-                url = _pick_stream_url(info)
+                duration = (info or {}).get("duration") or 0
+                if duration and duration <= 35:
+                    continue
+                url, kind = _pick_stream_url(info)
                 if url:
-                    return {
-                        "title": (info or {}).get("title") or entry.get("title") or "مقطع صوتي",
-                        "url": url,
-                    }
+                    title = (info or {}).get("title") or entry.get("title") or "مقطع صوتي"
+                    print(f"[Stream] kind={kind} dur={duration}s title={title}", flush=True)
+                    return {"title": title, "url": url}
             except Exception as exc:
                 msg = f"{type(exc).__name__}: {exc}".strip()
                 if msg not in errors:
@@ -266,10 +292,13 @@ async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.
         raise RuntimeError("مكتبة Opus غير متوفرة في البيئة الحالية.")
 
     src = discord.FFmpegPCMAudio(track["url"], **FFMPEG_OPTIONS)
+    src = discord.PCMVolumeTransformer(src, volume=1.0)
 
     def _after(err):
         if err:
             print(f"[Audio Error] {err}", flush=True)
+        else:
+            print(f"[Audio Done] {track['title']}", flush=True)
         asyncio.run_coroutine_threadsafe(play_next(guild, vc, tc), bot.loop)
 
     client_vc.play(src, after=_after)
