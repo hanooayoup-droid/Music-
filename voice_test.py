@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import time
+import urllib.request
 import discord
 
 intents = discord.Intents.default()
@@ -17,7 +18,9 @@ client = discord.Client(intents=intents)
 TOKEN = os.environ["TEST_BOT_TOKEN"]
 GUILD_ID = int(os.environ["TEST_GUILD_ID"])
 VC_ID = int(os.environ["TEST_VC_ID"])
-AUDIO_URL = os.environ["TEST_AUDIO_URL"]
+AUDIO_URL = os.environ["TEST_AUDIO_URL"].strip()
+
+FALLBACK_AUDIO_URL = "https://www2.cs.uic.edu/~i101/SoundFiles/BabyElephantWalk60.wav"
 
 
 def load_opus():
@@ -35,33 +38,58 @@ def load_opus():
     return False
 
 
-def resolve_stream_url(url: str) -> str:
-    # إذا كان الرابط ملفاً صوتياً مباشراً استخدمه كما هو
-    lower = url.lower().split("?")[0]
-    if lower.endswith((".mp3", ".ogg", ".wav", ".m4a", ".aac", ".opus")):
+def expand_redirect(url: str) -> str:
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            final_url = resp.geturl()
+            if final_url and final_url != url:
+                print(f"[TestRedirect] {url} -> {final_url}", flush=True)
+            return final_url or url
+    except Exception as e:
+        print(f"[TestRedirect] err={e}", flush=True)
         return url
 
-    try:
-        proc = subprocess.run(
-            ["yt-dlp", "-J", "--no-playlist", url],
-            capture_output=True,
-            text=True,
-            timeout=25,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            data = json.loads(proc.stdout)
-            if "url" in data and data["url"]:
-                print(f"[TestResolve] direct url ok ({data.get('protocol')})", flush=True)
-                return data["url"]
-            for fmt in reversed(data.get("formats") or []):
-                if fmt.get("acodec") != "none" and fmt.get("url"):
-                    print(f"[TestResolve] fmt={fmt.get('format_id')} proto={fmt.get('protocol')}", flush=True)
-                    return fmt["url"]
-        print(f"[TestResolve] yt-dlp rc={proc.returncode} err={proc.stderr[:200]}", flush=True)
-    except Exception as e:
-        print(f"[TestResolve] exc={e}", flush=True)
 
-    return url
+def resolve_stream_url(url: str) -> str:
+    clean = expand_redirect(url)
+    lower = clean.lower().split("?")[0]
+    if lower.endswith((".mp3", ".ogg", ".wav", ".m4a", ".aac", ".opus")):
+        print(f"[TestResolve] direct audio url", flush=True)
+        return clean
+
+    for cmd in (
+        ["yt-dlp", "-J", "--no-playlist", clean],
+        ["python3", "-m", "yt_dlp", "-J", "--no-playlist", clean],
+    ):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            if proc.returncode == 0 and proc.stdout:
+                data = json.loads(proc.stdout)
+                if data.get("url"):
+                    print(f"[TestResolve] ok proto={data.get('protocol')}", flush=True)
+                    return data["url"]
+                for fmt in reversed(data.get("formats") or []):
+                    if fmt.get("acodec") != "none" and fmt.get("url"):
+                        print(
+                            f"[TestResolve] fmt={fmt.get('format_id')} proto={fmt.get('protocol')}",
+                            flush=True,
+                        )
+                        return fmt["url"]
+            print(
+                f"[TestResolve] rc={proc.returncode} stderr={proc.stderr.strip()[:220]}",
+                flush=True,
+            )
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            print(f"[TestResolve] exc={e}", flush=True)
+
+    print(f"[TestResolve] fallback to {FALLBACK_AUDIO_URL}", flush=True)
+    return FALLBACK_AUDIO_URL
 
 
 class PipePCM(discord.AudioSource):
@@ -137,7 +165,10 @@ async def on_ready():
 
     voice_client = await vc.connect(reconnect=True)
     await guild.change_voice_state(channel=vc, self_deaf=True, self_mute=False)
-    print(f"[TestVC] connected={voice_client.is_connected()} endpoint={voice_client.endpoint}", flush=True)
+    print(
+        f"[TestVC] connected={voice_client.is_connected()} endpoint={voice_client.endpoint}",
+        flush=True,
+    )
 
     resolved_url = resolve_stream_url(AUDIO_URL)
     src = PipePCM(resolved_url)
@@ -156,7 +187,7 @@ async def on_ready():
 
     voice_client.play(src, after=after)
 
-    for i in range(1, 4):
+    for i in range(1, 5):
         await asyncio.sleep(5)
         print(
             f"[TestProbe {i*5}s] playing={voice_client.is_playing()} frames={src.frames} "
