@@ -158,6 +158,19 @@ async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.
     await refresh_panel(guild, vc, tc)
 
 
+async def enqueue_and_play(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.abc.Messageable, query: str) -> str:
+    await child_join(guild, vc, tc)
+    track = await fetch_audio(query)
+    guild_queues.setdefault(guild.id, []).append(track)
+    panel_tc = vc if vc.permissions_for(guild.me).send_messages else tc
+    client_vc = guild.voice_client
+    if client_vc and not client_vc.is_playing() and not client_vc.is_paused():
+        await play_next(guild, vc, panel_tc)
+    else:
+        await refresh_panel(guild, vc, panel_tc)
+    return track["title"]
+
+
 async def child_join(guild: discord.Guild, vc: discord.VoiceChannel, fallback_tc: discord.abc.Messageable):
     client_vc = guild.voice_client
     if client_vc and client_vc.is_connected():
@@ -195,10 +208,44 @@ async def auto_refresh():
                 pass
 
 
+class SearchModal(discord.ui.Modal):
+    def __init__(self, vc: discord.VoiceChannel):
+        super().__init__(title="بحث وتشغيل أغنية")
+        self.vc = vc
+        self.query_input = discord.ui.InputText(
+            label="اسم الأغنية أو الرابط",
+            placeholder="مثال: سودانيات أو رابط يوتيوب",
+            required=True,
+        )
+        self.add_item(self.query_input)
+
+    async def callback(self, interaction: discord.Interaction):
+        query = self.query_input.value.strip()
+        if not query:
+            return await safe_reply(interaction, "اكتب اسم الأغنية أولاً.")
+
+        member = interaction.user
+        target_vc = (
+            member.voice.channel
+            if isinstance(member, discord.Member) and member.voice and isinstance(member.voice.channel, discord.VoiceChannel)
+            else self.vc
+        )
+        await interaction.response.defer(ephemeral=True)
+        try:
+            title = await enqueue_and_play(interaction.guild, target_vc, interaction.channel, query)
+            await interaction.followup.send(f"تمت إضافة وتشغيل: **{title}**", ephemeral=True)
+        except Exception as e:
+            await interaction.followup.send(f"تعذر التشغيل: {e}", ephemeral=True)
+
+
 class ControlView(discord.ui.View):
     def __init__(self, vc: discord.VoiceChannel):
         super().__init__(timeout=None)
         self.vc = vc
+
+    @discord.ui.button(label="بحث", style=discord.ButtonStyle.success, emoji="🔍")
+    async def search_btn(self, button: discord.ui.Button, interaction: discord.Interaction):
+        await interaction.response.send_modal(SearchModal(self.vc))
 
     @discord.ui.button(label="إيقاف/استئناف", style=discord.ButtonStyle.secondary, emoji="⏯️")
     async def pause_resume(self, button: discord.ui.Button, interaction: discord.Interaction):
@@ -293,15 +340,8 @@ async def play_cmd(ctx: commands.Context, *, query: str):
     if not ctx.author.voice or not ctx.author.voice.channel:
         return await ctx.reply("ادخل روم صوتي أولاً.")
     vc = ctx.author.voice.channel
-    await child_join(ctx.guild, vc, ctx.channel)
-    track = await fetch_audio(query)
-    guild_queues.setdefault(ctx.guild.id, []).append(track)
-    tc = vc if vc.permissions_for(ctx.guild.me).send_messages else ctx.channel
-    client_vc = ctx.guild.voice_client
-    if client_vc and not client_vc.is_playing() and not client_vc.is_paused():
-        await play_next(ctx.guild, vc, tc)
-    else:
-        await refresh_panel(ctx.guild, vc, tc)
+    title = await enqueue_and_play(ctx.guild, vc, ctx.channel, query)
+    await ctx.reply(f"تمت إضافة **{title}** إلى القائمة.", mention_author=False)
 
 
 @bot.event
