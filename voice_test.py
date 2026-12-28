@@ -1,6 +1,7 @@
 import asyncio
 import ctypes
 import importlib.util
+import json
 import os
 import subprocess
 import time
@@ -32,6 +33,35 @@ def load_opus():
         except Exception:
             pass
     return False
+
+
+def resolve_stream_url(url: str) -> str:
+    # إذا كان الرابط ملفاً صوتياً مباشراً استخدمه كما هو
+    lower = url.lower().split("?")[0]
+    if lower.endswith((".mp3", ".ogg", ".wav", ".m4a", ".aac", ".opus")):
+        return url
+
+    try:
+        proc = subprocess.run(
+            ["yt-dlp", "-J", "--no-playlist", url],
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            data = json.loads(proc.stdout)
+            if "url" in data and data["url"]:
+                print(f"[TestResolve] direct url ok ({data.get('protocol')})", flush=True)
+                return data["url"]
+            for fmt in reversed(data.get("formats") or []):
+                if fmt.get("acodec") != "none" and fmt.get("url"):
+                    print(f"[TestResolve] fmt={fmt.get('format_id')} proto={fmt.get('protocol')}", flush=True)
+                    return fmt["url"]
+        print(f"[TestResolve] yt-dlp rc={proc.returncode} err={proc.stderr[:200]}", flush=True)
+    except Exception as e:
+        print(f"[TestResolve] exc={e}", flush=True)
+
+    return url
 
 
 class PipePCM(discord.AudioSource):
@@ -109,7 +139,8 @@ async def on_ready():
     await guild.change_voice_state(channel=vc, self_deaf=True, self_mute=False)
     print(f"[TestVC] connected={voice_client.is_connected()} endpoint={voice_client.endpoint}", flush=True)
 
-    src = PipePCM(AUDIO_URL)
+    resolved_url = resolve_stream_url(AUDIO_URL)
+    src = PipePCM(resolved_url)
     done = asyncio.Event()
 
     def after(err):
@@ -129,7 +160,7 @@ async def on_ready():
         await asyncio.sleep(5)
         print(
             f"[TestProbe {i*5}s] playing={voice_client.is_playing()} frames={src.frames} "
-            f"rc={voice_client.proc.poll() if hasattr(voice_client, 'proc') else src.proc.poll()}",
+            f"rc={src.proc.poll()}",
             flush=True,
         )
 
