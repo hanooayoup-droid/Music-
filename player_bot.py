@@ -1,5 +1,7 @@
 import asyncio
+import ctypes
 import ctypes.util
+import glob
 import json
 import os
 import discord
@@ -29,27 +31,52 @@ guild_loops: dict[int, bool] = {}
 guild_panels: dict[int, discord.Message] = {}
 guild_panel_targets: dict[int, tuple[int, int]] = {}
 bus_listener_task: asyncio.Task | None = None
+_opus_logged = False
 
 
-def ensure_opus_loaded():
+def ensure_opus_loaded() -> bool:
+    global _opus_logged
     if discord.opus.is_loaded():
         return True
-    candidates = [
+
+    candidates: list[str] = [
         "libopus.so.0",
         "libopus.so",
-        ctypes.util.find_library("opus"),
+        "/usr/lib/x86_64-linux-gnu/libopus.so.0",
+        "/usr/lib/aarch64-linux-gnu/libopus.so.0",
+        "/usr/lib/libopus.so.0",
     ]
-    for name in candidates:
-        if not name:
+
+    found = ctypes.util.find_library("opus")
+    if found:
+        candidates.append(found)
+
+    for pattern in (
+        "/usr/lib/**/libopus.so*",
+        "/lib/**/libopus.so*",
+        "/nix/store/*opus*/lib/libopus.so*",
+    ):
+        candidates.extend(glob.glob(pattern, recursive=True))
+
+    seen: set[str] = set()
+    for path in candidates:
+        if not path or path in seen:
             continue
+        seen.add(path)
         try:
-            discord.opus.load_opus(name)
+            ctypes.CDLL(path)
+            discord.opus.load_opus(path)
             if discord.opus.is_loaded():
-                print(f"[Opus] Loaded: {name}", flush=True)
+                if not _opus_logged:
+                    print(f"[Opus] Loaded: {path}", flush=True)
+                    _opus_logged = True
                 return True
         except Exception:
             continue
-    print("[Opus] Warning: libopus not found in system libraries", flush=True)
+
+    if not _opus_logged:
+        print("[Opus] Warning: libopus not found in system libraries", flush=True)
+        _opus_logged = True
     return False
 
 
@@ -107,6 +134,23 @@ async def child_bus_listener():
             await asyncio.sleep(2)
 
 
+def _pick_stream_url(info: dict | None) -> str | None:
+    if not info:
+        return None
+    if info.get("url"):
+        return info["url"]
+    formats = info.get("formats") or []
+    for fmt in reversed(formats):
+        url = fmt.get("url")
+        protocol = (fmt.get("protocol") or "").lower()
+        if url and fmt.get("acodec") != "none" and "m3u8" not in protocol:
+            return url
+    for fmt in reversed(formats):
+        if fmt.get("url"):
+            return fmt["url"]
+    return None
+
+
 def _extract_soundcloud_sync(query: str) -> dict:
     clean = query.strip()
     is_url = clean.startswith(("http://", "https://"))
@@ -118,44 +162,49 @@ def _extract_soundcloud_sync(query: str) -> dict:
         "noplaylist": True,
         "quiet": True,
         "no_warnings": True,
+        "socket_timeout": 12,
         "source_address": "0.0.0.0",
     }
 
-    if is_url:
-        with yt_dlp.YoutubeDL(base_opts) as ydl:
+    with yt_dlp.YoutubeDL(base_opts) as ydl:
+        if is_url:
             data = ydl.extract_info(clean, download=False)
-        if not data or not data.get("url"):
-            raise RuntimeError("تعذر استخراج رابط الصوت من SoundCloud.")
-        return {"title": data.get("title", "مقطع صوتي"), "url": data["url"]}
+            url = _pick_stream_url(data)
+            if not url:
+                raise RuntimeError("تعذر استخراج رابط الصوت من الرابط المباشر.")
+            return {
+                "title": (data or {}).get("title") or "مقطع صوتي",
+                "url": url,
+            }
 
-    search_opts = {**base_opts, "extract_flat": True}
-    with yt_dlp.YoutubeDL(search_opts) as ydl:
-        search_data = ydl.extract_info(f"scsearch12:{clean}", download=False)
+        search_opts = {**base_opts, "extract_flat": True}
+        with yt_dlp.YoutubeDL(search_opts) as search_ydl:
+            search_data = search_ydl.extract_info(f"scsearch15:{clean}", download=False)
 
-    entries = [e for e in ((search_data or {}).get("entries") or []) if e]
-    if not entries:
-        raise RuntimeError("لم يتم العثور على نتيجة في SoundCloud.")
+        entries = [e for e in ((search_data or {}).get("entries") or []) if e]
+        if not entries:
+            raise RuntimeError("لم يتم العثور على نتيجة في SoundCloud.")
 
-    errors: list[str] = []
-    for entry in entries:
-        candidate = entry.get("url") or entry.get("webpage_url")
-        if not candidate:
-            continue
-        try:
-            with yt_dlp.YoutubeDL(base_opts) as ydl:
+        errors: list[str] = []
+        for entry in entries:
+            candidate = entry.get("url") or entry.get("webpage_url")
+            if not candidate:
+                continue
+            try:
                 info = ydl.extract_info(candidate, download=False)
-            if info and info.get("url"):
-                return {
-                    "title": info.get("title") or entry.get("title") or "مقطع صوتي",
-                    "url": info["url"],
-                }
-        except Exception as exc:
-            msg = f"{type(exc).__name__}: {exc}".strip()
-            if msg not in errors:
-                errors.append(msg)
+                url = _pick_stream_url(info)
+                if url:
+                    return {
+                        "title": (info or {}).get("title") or entry.get("title") or "مقطع صوتي",
+                        "url": url,
+                    }
+            except Exception as exc:
+                msg = f"{type(exc).__name__}: {exc}".strip()
+                if msg not in errors:
+                    errors.append(msg)
 
-    summary = " | ".join(errors[-2:]) if errors else "لا توجد روابط قابلة للتشغيل في نتائج SoundCloud."
-    raise RuntimeError(summary)
+        summary = " | ".join(errors[-2:]) if errors else "كل النتائج محمية بـ DRM أو غير متاحة."
+        raise RuntimeError(summary)
 
 
 async def fetch_audio(query: str) -> dict:
@@ -213,7 +262,9 @@ async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.
     if guild_loops.get(guild.id, False):
         q.append(track)
 
-    ensure_opus_loaded()
+    if not ensure_opus_loaded():
+        raise RuntimeError("مكتبة Opus غير متوفرة في البيئة الحالية.")
+
     src = discord.FFmpegPCMAudio(track["url"], **FFMPEG_OPTIONS)
 
     def _after(err):
@@ -226,6 +277,8 @@ async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.
 
 
 async def enqueue_and_play(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.abc.Messageable, query: str) -> str:
+    if not ensure_opus_loaded():
+        raise RuntimeError("مكتبة Opus غير متوفرة في البيئة الحالية.")
     await child_join(guild, vc, tc)
     track = await fetch_audio(query)
     guild_queues.setdefault(guild.id, []).append(track)
