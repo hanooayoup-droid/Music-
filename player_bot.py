@@ -90,8 +90,7 @@ def _extract_soundcloud_sync(query: str) -> dict:
     if is_url and ("youtube.com" in clean or "youtu.be" in clean):
         raise ValueError("روابط يوتيوب معطلة حالياً. ابحث باسم المقطع أو استخدم رابط SoundCloud.")
 
-    target = clean if is_url else f"scsearch5:{clean}"
-    opts = {
+    base_opts = {
         "format": "bestaudio/best",
         "noplaylist": True,
         "quiet": True,
@@ -99,26 +98,40 @@ def _extract_soundcloud_sync(query: str) -> dict:
         "source_address": "0.0.0.0",
     }
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        data = ydl.extract_info(target, download=False)
+    if is_url:
+        with yt_dlp.YoutubeDL(base_opts) as ydl:
+            data = ydl.extract_info(clean, download=False)
+        if not data or not data.get("url"):
+            raise RuntimeError("تعذر استخراج رابط الصوت من SoundCloud.")
+        return {"title": data.get("title", "مقطع صوتي"), "url": data["url"]}
 
-    if not data:
+    search_opts = {**base_opts, "extract_flat": True}
+    with yt_dlp.YoutubeDL(search_opts) as ydl:
+        search_data = ydl.extract_info(f"scsearch8:{clean}", download=False)
+
+    entries = [e for e in ((search_data or {}).get("entries") or []) if e]
+    if not entries:
         raise RuntimeError("لم يتم العثور على نتيجة في SoundCloud.")
 
-    if "entries" in data:
-        entries = [e for e in (data.get("entries") or []) if e and e.get("url")]
-        if not entries:
-            raise RuntimeError("لا توجد مقاطع قابلة للتشغيل في SoundCloud.")
-        data = entries[0]
+    last_error = None
+    for entry in entries:
+        candidate = entry.get("url") or entry.get("webpage_url")
+        if not candidate:
+            continue
+        try:
+            with yt_dlp.YoutubeDL(base_opts) as ydl:
+                info = ydl.extract_info(candidate, download=False)
+            if info and info.get("url"):
+                return {
+                    "title": info.get("title") or entry.get("title") or "مقطع صوتي",
+                    "url": info["url"],
+                }
+        except Exception as exc:
+            last_error = exc
+            if "DRM" in str(exc):
+                continue
 
-    url = data.get("url")
-    if not url:
-        raise RuntimeError("تعذر استخراج رابط الصوت من SoundCloud.")
-
-    return {
-        "title": data.get("title", "مقطع صوتي"),
-        "url": url,
-    }
+    raise RuntimeError(str(last_error) if last_error else "كل النتائج محمية بـ DRM أو غير متاحة.")
 
 
 async def fetch_audio(query: str) -> dict:
