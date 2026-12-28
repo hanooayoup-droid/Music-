@@ -22,6 +22,8 @@ BOT_INDEX = int(os.environ.get("BOT_INDEX", "0") or "0")
 DISPATCH_HOST = os.environ.get("DISPATCH_HOST", "127.0.0.1")
 DISPATCH_PORT = int(os.environ.get("DISPATCH_PORT", "49152"))
 
+DIRECT_AUDIO_EXTS = (".mp3", ".ogg", ".wav", ".m4a", ".aac", ".opus")
+
 guild_queues: dict[int, list[dict]] = {}
 guild_current: dict[int, dict | None] = {}
 guild_loops: dict[int, bool] = {}
@@ -78,7 +80,7 @@ def ensure_opus_loaded() -> bool:
     return False
 
 
-def build_pcm_source(stream_url: str) -> discord.PCMAudio:
+def build_pcm_source(stream_url: str) -> discord.AudioSource:
     cmd = [
         "ffmpeg",
         "-nostdin",
@@ -240,6 +242,11 @@ def _extract_soundcloud_sync(query: str) -> dict:
     is_url = clean.startswith(("http://", "https://"))
     if is_url and ("youtube.com" in clean or "youtu.be" in clean):
         raise ValueError("روابط يوتيوب معطلة حالياً. ابحث باسم المقطع أو استخدم رابط SoundCloud.")
+
+    lower = clean.lower().split("?", 1)[0]
+    if is_url and "soundcloud.com" not in lower and lower.endswith(DIRECT_AUDIO_EXTS):
+        print(f"[Stream] kind=direct_file title=مقطع صوتي مباشر", flush=True)
+        return {"title": "مقطع صوتي مباشر", "url": clean}
 
     base_opts = {
         "format": "bestaudio/best",
