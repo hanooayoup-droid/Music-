@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import time
 import discord
 from discord.ext import commands, tasks
 import yt_dlp
@@ -15,7 +14,8 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 BOT_ROLE = os.environ.get("BOT_ROLE", "child").strip().lower()
 BOT_INDEX = int(os.environ.get("BOT_INDEX", "0") or "0")
-DISPATCH_CHANNEL_ID = int(os.environ.get("DISPATCH_CHANNEL_ID", "0") or "0")
+DISPATCH_HOST = os.environ.get("DISPATCH_HOST", "127.0.0.1")
+DISPATCH_PORT = int(os.environ.get("DISPATCH_PORT", "49152"))
 
 YTDL_OPTS = {
     "format": "bestaudio/best",
@@ -35,7 +35,6 @@ guild_current: dict[int, dict | None] = {}
 guild_loops: dict[int, bool] = {}
 guild_panels: dict[int, discord.Message] = {}
 guild_panel_targets: dict[int, tuple[int, int]] = {}
-seen_dispatches: set[str] = set()
 
 
 async def safe_reply(interaction: discord.Interaction, text: str, ephemeral: bool = True):
@@ -48,6 +47,48 @@ async def safe_reply(interaction: discord.Interaction, text: str, ephemeral: boo
         pass
 
 
+async def send_bus_dispatch(payload: dict) -> dict:
+    reader, writer = await asyncio.open_connection(DISPATCH_HOST, DISPATCH_PORT)
+    try:
+        req = (json.dumps({"type": "dispatch", "payload": payload}) + "\n").encode("utf-8")
+        writer.write(req)
+        await writer.drain()
+        line = await asyncio.wait_for(reader.readline(), timeout=5)
+        if not line:
+            return {"ok": False, "reason": "empty"}
+        return json.loads(line.decode("utf-8"))
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def child_bus_listener():
+    while True:
+        try:
+            reader, writer = await asyncio.open_connection(DISPATCH_HOST, DISPATCH_PORT)
+            reg = (json.dumps({"type": "register_child", "index": BOT_INDEX}) + "\n").encode("utf-8")
+            writer.write(reg)
+            await writer.drain()
+
+            while True:
+                line = await reader.readline()
+                if not line:
+                    break
+                msg = json.loads(line.decode("utf-8"))
+                if msg.get("type") == "join":
+                    p = msg["payload"]
+                    guild = bot.get_guild(int(p["guild_id"]))
+                    if not guild:
+                        continue
+                    vc = guild.get_channel(int(p["vc_id"]))
+                    tc = guild.get_channel(int(p["tc_id"])) or vc
+                    if isinstance(vc, discord.VoiceChannel):
+                        asyncio.create_task(child_join(guild, vc, tc))
+        except Exception as e:
+            print(f"[Child Bus #{BOT_INDEX}] {e}")
+            await asyncio.sleep(2)
+
+
 async def fetch_audio(query: str) -> dict:
     loop = asyncio.get_running_loop()
     data = await loop.run_in_executor(None, lambda: ytdl.extract_info(query, download=False))
@@ -58,16 +99,23 @@ async def fetch_audio(query: str) -> dict:
 
 def build_embed(guild: discord.Guild, vc: discord.VoiceChannel) -> discord.Embed:
     client_vc = guild.voice_client
-    status = "متوقف مؤقتاً" if (client_vc and client_vc.is_paused()) else ("قيد التشغيل" if (client_vc and client_vc.is_playing()) else "جاهز")
-    cur = guild_current.get(guild.id)
-    emb = discord.Embed(
-        title="لوحة التحكم الصوتية",
-        description=f"**الروم:** {vc.mention}\n**الحالة:** {status}\n**المشغّل:** `{cur['title']}`" if cur else f"**الروم:** {vc.mention}\n**الحالة:** {status}",
-        color=0x2B2623,
+    status = (
+        "متوقف مؤقتاً"
+        if (client_vc and client_vc.is_paused())
+        else ("قيد التشغيل" if (client_vc and client_vc.is_playing()) else "جاهز")
     )
+    cur = guild_current.get(guild.id)
+    desc = f"**الروم:** {vc.mention}\n**الحالة:** {status}"
+    if cur:
+        desc += f"\n**المشغّل:** `{cur['title']}`"
+    emb = discord.Embed(title="لوحة التحكم الصوتية", description=desc, color=0x2B2623)
     q = guild_queues.get(guild.id, [])
     if q:
-        emb.add_field(name=f"القائمة ({len(q)})", value="\n".join(f"`{i+1}.` {x['title']}" for i, x in enumerate(q[:5])), inline=False)
+        emb.add_field(
+            name=f"القائمة ({len(q)})",
+            value="\n".join(f"`{i+1}.` {x['title']}" for i, x in enumerate(q[:5])),
+            inline=False,
+        )
     emb.set_footer(text=f"بوت #{BOT_INDEX}: {guild.me.display_name} • تحديث كل دقيقة")
     return emb
 
@@ -210,11 +258,19 @@ class EntryView(discord.ui.View):
         if not isinstance(vc, discord.VoiceChannel):
             return await safe_reply(interaction, "غير مدعوم.")
 
-        await safe_reply(interaction, f"جاري استدعاء مشغّل إلى {vc.mention}...")
-        ch = interaction.guild.get_channel(DISPATCH_CHANNEL_ID) if DISPATCH_CHANNEL_ID else None
-        if isinstance(ch, discord.TextChannel):
-            payload = {"id": str(interaction.id), "guild_id": interaction.guild.id, "vc_id": vc.id, "tc_id": interaction.channel.id if interaction.channel else vc.id, "ts": int(time.time())}
-            await ch.send(f"DISPATCH:{json.dumps(payload)}")
+        payload = {
+            "guild_id": interaction.guild.id,
+            "vc_id": vc.id,
+            "tc_id": interaction.channel.id if interaction.channel else vc.id,
+        }
+        try:
+            res = await send_bus_dispatch(payload)
+            if res.get("ok"):
+                await safe_reply(interaction, f"دخل المشغّل #{res.get('child')} إلى {vc.mention}.")
+            else:
+                await safe_reply(interaction, f"تعذر الاستدعاء ({res.get('reason')}). تأكد من إضافة BOT_TOKEN_2.")
+        except Exception as e:
+            await safe_reply(interaction, f"خطأ في الربط الداخلي: {e}")
 
 
 @bot.command(name="panel")
@@ -244,36 +300,12 @@ async def play_cmd(ctx: commands.Context, *, query: str):
 
 
 @bot.event
-async def on_message(message: discord.Message):
-    if BOT_ROLE == "child" and DISPATCH_CHANNEL_ID and message.channel.id == DISPATCH_CHANNEL_ID and message.content.startswith("DISPATCH:"):
-        try:
-            data = json.loads(message.content.removeprefix("DISPATCH:"))
-            did = str(data.get("id", ""))
-            if not did or did in seen_dispatches:
-                return
-            seen_dispatches.add(did)
-            guild = bot.get_guild(int(data["guild_id"]))
-            if not guild:
-                return
-            vc = guild.get_channel(int(data["vc_id"]))
-            tc = guild.get_channel(int(data["tc_id"])) or vc
-            if not isinstance(vc, discord.VoiceChannel):
-                return
-            client_vc = guild.voice_client
-            if client_vc and client_vc.is_connected() and client_vc.channel.id != vc.id and BOT_INDEX != 2:
-                return
-            await child_join(guild, vc, tc)
-        except Exception as e:
-            print(f"[Dispatch Error] {e}")
-        return
-    await bot.process_commands(message)
-
-
-@bot.event
 async def on_ready():
     bot.add_view(EntryView())
-    if BOT_ROLE == "child" and not auto_refresh.is_running():
-        auto_refresh.start()
+    if BOT_ROLE == "child":
+        if not auto_refresh.is_running():
+            auto_refresh.start()
+        bot.loop.create_task(child_bus_listener())
     print(f"Ready: {bot.user} | role={BOT_ROLE} | idx={BOT_INDEX}")
 
 
