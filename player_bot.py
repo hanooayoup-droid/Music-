@@ -1,7 +1,6 @@
 import asyncio
 import json
 import os
-import shutil
 import discord
 from discord.ext import commands, tasks
 import yt_dlp
@@ -29,18 +28,6 @@ guild_loops: dict[int, bool] = {}
 guild_panels: dict[int, discord.Message] = {}
 guild_panel_targets: dict[int, tuple[int, int]] = {}
 bus_listener_task: asyncio.Task | None = None
-
-
-def detect_js_runtimes() -> dict | None:
-    runtimes = {}
-    for name in ("deno", "node", "bun"):
-        path = shutil.which(name)
-        if path:
-            runtimes[name] = {"path": path}
-    return runtimes or None
-
-
-JS_RUNTIMES = detect_js_runtimes()
 
 
 async def safe_reply(interaction: discord.Interaction, text: str, ephemeral: bool = True):
@@ -97,56 +84,46 @@ async def child_bus_listener():
             await asyncio.sleep(2)
 
 
-def _extract_sync(query: str) -> dict:
-    is_url = query.startswith(("http://", "https://"))
-    candidates = [query] if is_url else [f"ytsearch5:{query}", f"scsearch5:{query}"]
+def _extract_soundcloud_sync(query: str) -> dict:
+    clean = query.strip()
+    is_url = clean.startswith(("http://", "https://"))
+    if is_url and ("youtube.com" in clean or "youtu.be" in clean):
+        raise ValueError("روابط يوتيوب معطلة حالياً. ابحث باسم المقطع أو استخدم رابط SoundCloud.")
 
-    client_profiles = [
-        ["android", "ios"],
-        ["tv_embedded", "web"],
-        None,
-    ]
+    target = clean if is_url else f"scsearch5:{clean}"
+    opts = {
+        "format": "bestaudio/best",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "source_address": "0.0.0.0",
+    }
 
-    last_error = None
-    for target in candidates:
-        for clients in client_profiles:
-            opts = {
-                "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio/best",
-                "noplaylist": True,
-                "quiet": True,
-                "no_warnings": True,
-                "source_address": "0.0.0.0",
-            }
-            if JS_RUNTIMES:
-                opts["js_runtimes"] = JS_RUNTIMES
-            if clients:
-                opts["extractor_args"] = {"youtube": {"player_client": clients}}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        data = ydl.extract_info(target, download=False)
 
-            try:
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    data = ydl.extract_info(target, download=False)
-                if not data:
-                    continue
-                if "entries" in data:
-                    entries = [e for e in (data.get("entries") or []) if e and e.get("url")]
-                    if not entries:
-                        continue
-                    data = entries[0]
-                if data.get("url"):
-                    return {
-                        "title": data.get("title", "مقطع صوتي"),
-                        "url": data["url"],
-                    }
-            except Exception as exc:
-                last_error = exc
-                continue
+    if not data:
+        raise RuntimeError("لم يتم العثور على نتيجة في SoundCloud.")
 
-    raise RuntimeError(str(last_error) if last_error else "تعذر استخراج رابط الصوت.")
+    if "entries" in data:
+        entries = [e for e in (data.get("entries") or []) if e and e.get("url")]
+        if not entries:
+            raise RuntimeError("لا توجد مقاطع قابلة للتشغيل في SoundCloud.")
+        data = entries[0]
+
+    url = data.get("url")
+    if not url:
+        raise RuntimeError("تعذر استخراج رابط الصوت من SoundCloud.")
+
+    return {
+        "title": data.get("title", "مقطع صوتي"),
+        "url": url,
+    }
 
 
 async def fetch_audio(query: str) -> dict:
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, lambda: _extract_sync(query.strip()))
+    return await loop.run_in_executor(None, lambda: _extract_soundcloud_sync(query))
 
 
 def build_embed(guild: discord.Guild, vc: discord.VoiceChannel) -> discord.Embed:
@@ -262,11 +239,11 @@ async def auto_refresh():
 
 class SearchModal(discord.ui.Modal):
     def __init__(self, vc: discord.VoiceChannel):
-        super().__init__(title="بحث وتشغيل")
+        super().__init__(title="بحث SoundCloud")
         self.vc = vc
         self.query_input = discord.ui.InputText(
-            label="اسم المقطع أو رابط مباشر",
-            placeholder="اكتب اسم المقطع أو رابط يوتيوب/ساوندكلاود",
+            label="اسم المقطع أو رابط SoundCloud",
+            placeholder="مثال: سودانيات أو رابط صوتي مباشر",
             required=True,
         )
         self.add_item(self.query_input)
@@ -409,7 +386,7 @@ async def on_ready():
             auto_refresh.start()
         if bus_listener_task is None or bus_listener_task.done():
             bus_listener_task = bot.loop.create_task(child_bus_listener())
-    print(f"Ready: {bot.user} | role={BOT_ROLE} | idx={BOT_INDEX} | js={list(JS_RUNTIMES.keys()) if JS_RUNTIMES else 'none'}")
+    print(f"Ready: {bot.user} | role={BOT_ROLE} | idx={BOT_INDEX} | source=soundcloud")
 
 
 bot.run(os.environ["DISCORD_BOT_TOKEN"])
