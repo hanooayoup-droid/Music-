@@ -138,7 +138,7 @@ class MusicBot(commands.Bot):
 
     async def play_next(self, guild_id):
         state = self.players.get(guild_id)
-        guild = self.get_guild(guild_id)
+        guild = self.get_guild(guild_id); print(f"[NEXT] queue={len(state['queue']) if state else None}", flush=True)
         if not state or not guild or not guild.voice_client:
             return
         if state["loop"] and state.get("current"):
@@ -183,7 +183,7 @@ class MusicBot(commands.Bot):
             raise RuntimeError("لم أجد نتائج في SoundCloud.")
         state = self.players.setdefault(guild_id, new_state())
         state["queue"].extend(results)
-        guild = self.get_guild(guild_id)
+        guild = self.get_guild(guild_id); print(f"[SEARCH] guild={bool(guild)} vc={bool(guild and guild.voice_client)} playing={guild.voice_client.is_playing() if guild and guild.voice_client else None}", flush=True)
         if guild and guild.voice_client and not guild.voice_client.is_playing():
             await self.play_next(guild_id)
         return results
