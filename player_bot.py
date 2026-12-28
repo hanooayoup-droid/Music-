@@ -97,7 +97,7 @@ def build_pcm_source(stream_url: str) -> discord.AudioSource:
         "ffmpeg",
         "-nostdin",
         "-loglevel",
-        "error",
+        "warning",
         "-reconnect",
         "1",
         "-reconnect_streamed",
@@ -124,18 +124,32 @@ def build_pcm_source(stream_url: str) -> discord.AudioSource:
         bufsize=0,
     )
 
+    frame_size = discord.opus.Encoder.FRAME_SIZE
+
     class _PipePCM(discord.AudioSource):
         def __init__(self, process: subprocess.Popen):
             self.process = process
             self._stdout = process.stdout
+            self.frames_sent = 0
+            self._buf = bytearray()
 
         def read(self) -> bytes:
             if not self._stdout:
                 return b""
-            data = self._stdout.read(discord.opus.Encoder.FRAME_SIZE)
-            if len(data) != discord.opus.Encoder.FRAME_SIZE:
-                return b""
-            return data
+            while len(self._buf) < frame_size:
+                if self.process.poll() is not None and not self._buf:
+                    return b""
+                chunk = self._stdout.read(frame_size - len(self._buf))
+                if not chunk:
+                    if self.process.poll() is not None:
+                        return b""
+                    time.sleep(0.01)
+                    continue
+                self._buf.extend(chunk)
+            out = bytes(self._buf[:frame_size])
+            del self._buf[:frame_size]
+            self.frames_sent += 1
+            return out
 
         def is_opus(self) -> bool:
             return False
@@ -354,6 +368,21 @@ async def refresh_panel(guild: discord.Guild, vc: discord.VoiceChannel, tc: disc
     guild_panels[guild.id] = await tc.send(embed=emb, view=view)
 
 
+async def _probe_playback(guild: discord.Guild, src, started_at: float):
+    await asyncio.sleep(5)
+    client_vc = guild.voice_client
+    proc = getattr(src, "process", None)
+    rc = proc.poll() if proc else None
+    frames = getattr(src, "frames_sent", 0)
+    playing = bool(client_vc and client_vc.is_playing())
+    connected = bool(client_vc and client_vc.is_connected())
+    print(
+        f"[AudioProbe] connected={connected} playing={playing} frames={frames} "
+        f"proc_rc={rc} elapsed={time.monotonic() - started_at:.1f}s",
+        flush=True,
+    )
+
+
 async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.abc.Messageable):
     client_vc = guild.voice_client
     if not client_vc or not client_vc.is_connected():
@@ -383,6 +412,7 @@ async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.
 
     def _after(err):
         elapsed = time.monotonic() - started_at
+        frames = getattr(src, "frames_sent", 0)
         stderr_msg = ""
         try:
             if getattr(src, "process", None) and src.process.stderr:
@@ -391,14 +421,15 @@ async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.
             pass
         src.cleanup()
         if err:
-            print(f"[Audio Error] {err} (after {elapsed:.1f}s)", flush=True)
+            print(f"[Audio Error] {err} (after {elapsed:.1f}s, frames={frames})", flush=True)
         else:
-            print(f"[Audio Done] {track['title']} (after {elapsed:.1f}s)", flush=True)
+            print(f"[Audio Done] {track['title']} (after {elapsed:.1f}s, frames={frames})", flush=True)
         if stderr_msg:
             print(f"[FFmpeg Stderr] {stderr_msg[:300]}", flush=True)
         asyncio.run_coroutine_threadsafe(play_next(guild, vc, tc), bot.loop)
 
     client_vc.play(src, after=_after)
+    asyncio.create_task(_probe_playback(guild, src, started_at))
     await refresh_panel(guild, vc, tc)
 
 
@@ -424,12 +455,7 @@ async def child_join(guild: discord.Guild, vc: discord.VoiceChannel, fallback_tc
         if client_vc.channel.id != vc.id:
             await client_vc.move_to(vc)
     else:
-        client_vc = await vc.connect(reconnect=True)
-
-    try:
-        await guild.change_voice_state(channel=vc, self_deaf=True, self_mute=False)
-    except Exception:
-        pass
+        client_vc = await vc.connect(reconnect=True, self_deaf=True)
 
     guild_queues.setdefault(guild.id, [])
     tc = vc if vc.permissions_for(guild.me).send_messages else fallback_tc
