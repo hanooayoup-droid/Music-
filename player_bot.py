@@ -23,10 +23,9 @@ DISPATCH_PORT = int(os.environ.get("DISPATCH_PORT", "49152"))
 FFMPEG_OPTIONS = {
     "before_options": (
         "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
-        "-nostdin -user_agent \"Mozilla/5.0\" "
-        "-headers \"Referer: https://soundcloud.com/\\r\\nOrigin: https://soundcloud.com\\r\\n\""
+        "-nostdin -user_agent \"Mozilla/5.0\""
     ),
-    "options": "-vn -ar 48000 -ac 2 -loglevel warning",
+    "options": "-vn -loglevel error",
 }
 
 guild_queues: dict[int, list[dict]] = {}
@@ -291,8 +290,13 @@ async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.
     if not ensure_opus_loaded():
         raise RuntimeError("مكتبة Opus غير متوفرة في البيئة الحالية.")
 
-    src = discord.FFmpegPCMAudio(track["url"], **FFMPEG_OPTIONS)
-    src = discord.PCMVolumeTransformer(src, volume=1.0)
+    stream_url = (track.get("url") or "").strip()
+    if not stream_url:
+        print("[Audio Error] Empty stream URL", flush=True)
+        asyncio.run_coroutine_threadsafe(play_next(guild, vc, tc), bot.loop)
+        return
+
+    src = discord.FFmpegPCMAudio(stream_url, **FFMPEG_OPTIONS)
 
     def _after(err):
         if err:
