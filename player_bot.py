@@ -4,6 +4,7 @@ import ctypes.util
 import glob
 import json
 import os
+import subprocess
 import time
 import discord
 from discord.ext import commands, tasks
@@ -20,14 +21,6 @@ BOT_ROLE = os.environ.get("BOT_ROLE", "child").strip().lower()
 BOT_INDEX = int(os.environ.get("BOT_INDEX", "0") or "0")
 DISPATCH_HOST = os.environ.get("DISPATCH_HOST", "127.0.0.1")
 DISPATCH_PORT = int(os.environ.get("DISPATCH_PORT", "49152"))
-
-FFMPEG_OPTIONS = {
-    "before_options": (
-        "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
-        "-nostdin -user_agent \"Mozilla/5.0\""
-    ),
-    "options": "-vn -loglevel error",
-}
 
 guild_queues: dict[int, list[dict]] = {}
 guild_current: dict[int, dict | None] = {}
@@ -83,6 +76,73 @@ def ensure_opus_loaded() -> bool:
         print("[Opus] Warning: libopus not found in system libraries", flush=True)
         _opus_logged = True
     return False
+
+
+def build_pcm_source(stream_url: str) -> discord.PCMAudio:
+    cmd = [
+        "ffmpeg",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-reconnect",
+        "1",
+        "-reconnect_streamed",
+        "1",
+        "-reconnect_delay_max",
+        "5",
+        "-user_agent",
+        "Mozilla/5.0",
+        "-i",
+        stream_url,
+        "-vn",
+        "-f",
+        "s16le",
+        "-ar",
+        "48000",
+        "-ac",
+        "2",
+        "pipe:1",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=0,
+    )
+
+    class _PipePCM(discord.AudioSource):
+        def __init__(self, process: subprocess.Popen):
+            self.process = process
+            self._stdout = process.stdout
+
+        def read(self) -> bytes:
+            if not self._stdout:
+                return b""
+            data = self._stdout.read(discord.opus.Encoder.FRAME_SIZE)
+            if len(data) != discord.opus.Encoder.FRAME_SIZE:
+                return b""
+            return data
+
+        def is_opus(self) -> bool:
+            return False
+
+        def cleanup(self) -> None:
+            try:
+                if self._stdout:
+                    self._stdout.close()
+            except Exception:
+                pass
+            if self.process and self.process.poll() is None:
+                try:
+                    self.process.terminate()
+                    self.process.wait(timeout=2)
+                except Exception:
+                    try:
+                        self.process.kill()
+                    except Exception:
+                        pass
+
+    return _PipePCM(proc)
 
 
 async def safe_reply(interaction: discord.Interaction, text: str, ephemeral: bool = True):
@@ -298,18 +358,25 @@ async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.
         asyncio.run_coroutine_threadsafe(play_next(guild, vc, tc), bot.loop)
         return
 
-    src = discord.FFmpegPCMAudio(stream_url, **FFMPEG_OPTIONS)
+    src = build_pcm_source(stream_url)
     started_at = time.monotonic()
     guild_play_started[guild.id] = started_at
 
     def _after(err):
         elapsed = time.monotonic() - started_at
+        stderr_msg = ""
+        try:
+            if getattr(src, "process", None) and src.process.stderr:
+                stderr_msg = src.process.stderr.read().decode("utf-8", errors="ignore").strip()
+        except Exception:
+            pass
+        src.cleanup()
         if err:
             print(f"[Audio Error] {err} (after {elapsed:.1f}s)", flush=True)
         else:
             print(f"[Audio Done] {track['title']} (after {elapsed:.1f}s)", flush=True)
-            if elapsed < 3.0:
-                print("[Audio Warning] Stream ended under 3s; check Discord voice encryption/DAVE or track URL", flush=True)
+        if stderr_msg:
+            print(f"[FFmpeg Stderr] {stderr_msg[:300]}", flush=True)
         asyncio.run_coroutine_threadsafe(play_next(guild, vc, tc), bot.loop)
 
     client_vc.play(src, after=_after)
