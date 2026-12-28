@@ -1,5 +1,7 @@
 import asyncio
+import json
 import os
+import time
 import discord
 from discord.ext import commands, tasks
 import yt_dlp
@@ -11,8 +13,9 @@ intents.message_content = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 
-BOT_ROLE = os.environ.get("BOT_ROLE", "player").strip().lower()  # "panel" أو "player"
-PLAYER_BOT_ID = int(os.environ.get("PLAYER_BOT_ID", "0") or "0")
+BOT_ROLE = os.environ.get("BOT_ROLE", "child").strip().lower()  # "parent" أو "child"
+BOT_INDEX = int(os.environ.get("BOT_INDEX", "0") or "0")
+DISPATCH_CHANNEL_ID = int(os.environ.get("DISPATCH_CHANNEL_ID", "0") or "0")
 
 YTDL_OPTS = {
     "format": "bestaudio/best",
@@ -22,10 +25,7 @@ YTDL_OPTS = {
     "source_address": "0.0.0.0",
 }
 
-FFMPEG_BEFORE = (
-    "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
-    "-nostdin"
-)
+FFMPEG_BEFORE = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
 FFMPEG_OPTIONS = {
     "before_options": FFMPEG_BEFORE,
     "options": "-vn -af loudnorm=I=-14:TP=-1.5:LRA=11",
@@ -37,7 +37,18 @@ guild_queues: dict[int, list[dict]] = {}
 guild_current: dict[int, dict | None] = {}
 guild_loops: dict[int, bool] = {}
 guild_panels: dict[int, discord.Message] = {}
-guild_panel_targets: dict[int, tuple[int, int]] = {}  # guild_id -> (voice_channel_id, text_channel_id)
+guild_panel_targets: dict[int, tuple[int, int]] = {}
+processed_dispatches: set[str] = set()
+
+
+async def safe_reply(interaction: discord.Interaction, content: str, ephemeral: bool = True):
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.send_message(content, ephemeral=ephemeral)
+        else:
+            await interaction.followup.send(content, ephemeral=ephemeral)
+    except discord.HTTPException:
+        pass
 
 
 async def fetch_audio(query: str) -> dict:
@@ -75,7 +86,7 @@ def build_panel_embed(guild: discord.Guild, current: dict | None, voice_channel:
     if queue:
         preview = "\n".join(f"`{i+1}.` {item['title']}" for i, item in enumerate(queue[:5]))
         embed.add_field(name=f"قائمة الانتظار ({len(queue)})", value=preview, inline=False)
-    embed.set_footer(text=f"المشغّل: {guild.me.display_name} • تحديث تلقائي كل دقيقة")
+    embed.set_footer(text=f"الابن #{BOT_INDEX}: {guild.me.display_name} • تحديث تلقائي كل دقيقة")
     return embed
 
 
@@ -130,9 +141,27 @@ async def play_next(guild: discord.Guild, text_channel: discord.abc.Messageable,
     await refresh_panel(guild, track, voice_channel, text_channel)
 
 
+async def force_join_and_panel(guild: discord.Guild, voice_channel: discord.VoiceChannel, fallback_channel: discord.abc.Messageable):
+    # محاولة الدخول حتى لو الروم ممتلئ (تعتمد على صلاحيات البوت في السيرفر)
+    vc = guild.voice_client
+    try:
+        if vc and vc.is_connected():
+            if vc.channel.id != voice_channel.id:
+                await vc.move_to(voice_channel)
+        else:
+            vc = await voice_channel.connect(reconnect=True, self_deaf=True)
+    except discord.ClientException:
+        vc = await voice_channel.connect(reconnect=True, self_deaf=True)
+
+    guild_queues.setdefault(guild.id, [])
+    panel_channel = voice_channel if voice_channel.permissions_for(guild.me).send_messages else fallback_channel
+    guild_panel_targets[guild.id] = (voice_channel.id, panel_channel.id)
+    await refresh_panel(guild, guild_current.get(guild.id), voice_channel, panel_channel)
+
+
 @tasks.loop(seconds=60)
 async def auto_refresh_panels():
-    if BOT_ROLE != "player":
+    if BOT_ROLE != "child":
         return
     for guild_id, (vc_id, tc_id) in list(guild_panel_targets.items()):
         guild = bot.get_guild(guild_id)
@@ -143,9 +172,9 @@ async def auto_refresh_panels():
         tc = guild.get_channel(tc_id)
         if isinstance(vc, discord.VoiceChannel) and tc:
             try:
-                await refresh_panel(guild, guild_current.get(guild_id), vc, tc)
-            except Exception as exc:
-                print(f"[Panel Refresh Error] {guild_id}: {exc}")
+                await refresh_panel(guild, guild_current.get(guild.id), vc, tc)
+            except discord.HTTPException:
+                pass
 
 
 class ControlPanelView(discord.ui.View):
@@ -157,34 +186,36 @@ class ControlPanelView(discord.ui.View):
     async def pause_resume(self, button: discord.ui.Button, interaction: discord.Interaction):
         vc = interaction.guild.voice_client
         if not vc:
-            return await interaction.response.send_message("المشغّل غير متصل بروم صوتي.", ephemeral=True)
+            return await safe_reply(interaction, "المشغّل غير متصل بروم صوتي.")
         if vc.is_paused():
             vc.resume()
-            await interaction.response.send_message("تم الاستئناف.", ephemeral=True)
+            await safe_reply(interaction, "تم الاستئناف.")
         elif vc.is_playing():
             vc.pause()
-            await interaction.response.send_message("تم الإيقاف المؤقت.", ephemeral=True)
+            await safe_reply(interaction, "تم الإيقاف المؤقت.")
         else:
-            await interaction.response.send_message("لا يوجد مقطع قيد التشغيل.", ephemeral=True)
-        text_ch = interaction.channel
-        if text_ch:
-            await refresh_panel(interaction.guild, guild_current.get(interaction.guild.id), self.voice_channel, text_ch)
+            await safe_reply(interaction, "لا يوجد مقطع قيد التشغيل.")
+        if interaction.channel:
+            try:
+                await refresh_panel(interaction.guild, guild_current.get(interaction.guild.id), self.voice_channel, interaction.channel)
+            except discord.HTTPException:
+                pass
 
     @discord.ui.button(label="تخطي", style=discord.ButtonStyle.primary, emoji="⏭️")
     async def skip(self, button: discord.ui.Button, interaction: discord.Interaction):
         vc = interaction.guild.voice_client
         if vc and (vc.is_playing() or vc.is_paused()):
             vc.stop()
-            await interaction.response.send_message("تم التخطي.", ephemeral=True)
+            await safe_reply(interaction, "تم التخطي.")
         else:
-            await interaction.response.send_message("لا يوجد مقطع لتخطيه.", ephemeral=True)
+            await safe_reply(interaction, "لا يوجد مقطع لتخطيه.")
 
     @discord.ui.button(label="تكرار", style=discord.ButtonStyle.secondary, emoji="🔁")
     async def toggle_loop(self, button: discord.ui.Button, interaction: discord.Interaction):
         gid = interaction.guild.id
         guild_loops[gid] = not guild_loops.get(gid, False)
         state = "مفعّل" if guild_loops[gid] else "متوقف"
-        await interaction.response.send_message(f"وضع التكرار الآن: **{state}**.", ephemeral=True)
+        await safe_reply(interaction, f"وضع التكرار الآن: **{state}**.")
 
     @discord.ui.button(label="مغادرة", style=discord.ButtonStyle.danger, emoji="⏏️")
     async def leave(self, button: discord.ui.Button, interaction: discord.Interaction):
@@ -201,7 +232,7 @@ class ControlPanelView(discord.ui.View):
                 await msg.delete()
             except discord.HTTPException:
                 pass
-        await interaction.response.send_message("تمت المغادرة وتنظيف اللوحة.", ephemeral=True)
+        await safe_reply(interaction, "تمت المغادرة وتنظيف اللوحة.")
 
 
 class JoinEntryView(discord.ui.View):
@@ -210,52 +241,48 @@ class JoinEntryView(discord.ui.View):
 
     @discord.ui.button(label="إدخال", style=discord.ButtonStyle.success, custom_id="voice_join_btn", emoji="🎧")
     async def join_button(self, button: discord.ui.Button, interaction: discord.Interaction):
-        if BOT_ROLE != "player":
+        if BOT_ROLE != "parent":
             return
 
         member = interaction.user
         if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
-            return await interaction.response.send_message(
-                "ادخل روم صوتي أولاً ثم اضغط **إدخال**.", ephemeral=True
-            )
+            return await safe_reply(interaction, "ادخل روم صوتي أولاً ثم اضغط **إدخال**.")
 
         target_channel = member.voice.channel
         if not isinstance(target_channel, discord.VoiceChannel):
-            return await interaction.response.send_message("هذا النوع من الرومات غير مدعوم.", ephemeral=True)
+            return await safe_reply(interaction, "هذا النوع من الرومات غير مدعوم.")
 
-        await interaction.response.defer(ephemeral=True)
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True)
 
-        vc = interaction.guild.voice_client
-        if vc and vc.is_connected():
-            if vc.channel.id != target_channel.id:
-                await vc.move_to(target_channel)
+        dispatch_ch = interaction.guild.get_channel(DISPATCH_CHANNEL_ID) if DISPATCH_CHANNEL_ID else None
+        payload = {
+            "id": f"{interaction.id}",
+            "guild_id": interaction.guild.id,
+            "voice_channel_id": target_channel.id,
+            "fallback_channel_id": interaction.channel.id if interaction.channel else target_channel.id,
+            "ts": int(time.time()),
+        }
+
+        if isinstance(dispatch_ch, discord.TextChannel):
+            await dispatch_ch.send(f"DISPATCH:{json.dumps(payload)}")
+            await safe_reply(
+                interaction,
+                f"تم إرسال إشعار فوري للبوتات الأبناء للدخول إلى {target_channel.mention}.",
+            )
         else:
-            vc = await target_channel.connect(reconnect=True)
-
-        guild_queues.setdefault(interaction.guild.id, [])
-        panel_channel = target_channel if target_channel.permissions_for(interaction.guild.me).send_messages else interaction.channel
-        guild_panel_targets[interaction.guild.id] = (target_channel.id, panel_channel.id)
-        await refresh_panel(interaction.guild, guild_current.get(interaction.guild.id), target_channel, panel_channel)
-
-        await interaction.followup.send(
-            f"دخل المشغّل **{interaction.guild.me.display_name}** إلى {target_channel.mention} ونزّل لوحة التحكم.",
-            ephemeral=True,
-        )
+            await safe_reply(interaction, "اضبط `DISPATCH_CHANNEL_ID` لقناة الإشعارات المخفية أولاً.")
 
 
 @bot.command(name="panel")
 @commands.has_permissions(manage_guild=True)
 async def send_entry_panel(ctx: commands.Context):
-    if BOT_ROLE != "panel":
+    if BOT_ROLE != "parent":
         return
 
-    player_mention = f"<@{PLAYER_BOT_ID}>" if PLAYER_BOT_ID else "بوت المشغّل"
     embed = discord.Embed(
-        title="بوابة الدخول الصوتي",
-        description=(
-            f"اضغط **إدخال** ليستشعر البوت الروم الذي تجلس فيه وينضم {player_mention} "
-            "مع إنزال لوحة التحكم وتحديثها تلقائياً كل دقيقة."
-        ),
+        title="Sudanship Music • بوابة الدخول",
+        description="اضغط **إدخال** ليستشعر البوت الأب رومك ويرسل إشعاراً فورياً لأحد الأبناء للدخول وإنزال اللوحة.",
         color=0x1F1F22,
     )
     await ctx.send(embed=embed, view=JoinEntryView())
@@ -263,25 +290,20 @@ async def send_entry_panel(ctx: commands.Context):
 
 @bot.command(name="play")
 async def play_cmd(ctx: commands.Context, *, query: str):
-    if BOT_ROLE != "player":
+    if BOT_ROLE != "child":
         return
     if not ctx.author.voice or not ctx.author.voice.channel:
         return await ctx.reply("ادخل روم صوتي أولاً.")
 
     target_channel = ctx.author.voice.channel
-    vc = ctx.voice_client
-    if not vc or not vc.is_connected():
-        vc = await target_channel.connect(reconnect=True)
-    elif vc.channel.id != target_channel.id:
-        await vc.move_to(target_channel)
+    await force_join_and_panel(ctx.guild, target_channel, ctx.channel)
 
     track = await fetch_audio(query)
     guild_queues.setdefault(ctx.guild.id, []).append(track)
 
+    vc = ctx.voice_client
     panel_channel = target_channel if target_channel.permissions_for(ctx.guild.me).send_messages else ctx.channel
-    guild_panel_targets[ctx.guild.id] = (target_channel.id, panel_channel.id)
-
-    if not vc.is_playing() and not vc.is_paused():
+    if vc and not vc.is_playing() and not vc.is_paused():
         await play_next(ctx.guild, panel_channel, target_channel)
     else:
         await refresh_panel(ctx.guild, guild_current.get(ctx.guild.id), target_channel, panel_channel)
@@ -289,11 +311,44 @@ async def play_cmd(ctx: commands.Context, *, query: str):
 
 
 @bot.event
+async def on_message(message: discord.Message):
+    if BOT_ROLE == "child" and DISPATCH_CHANNEL_ID and message.channel.id == DISPATCH_CHANNEL_ID:
+        if message.content.startswith("DISPATCH:"):
+            try:
+                data = json.loads(message.content.removeprefix("DISPATCH:"))
+                dispatch_id = str(data.get("id", ""))
+                if not dispatch_id or dispatch_id in processed_dispatches:
+                    return
+                processed_dispatches.add(dispatch_id)
+
+                guild = bot.get_guild(int(data["guild_id"]))
+                if not guild:
+                    return
+                vc = guild.get_channel(int(data["voice_channel_id"]))
+                fb = guild.get_channel(int(data["fallback_channel_id"])) or vc
+                if not isinstance(vc, discord.VoiceChannel):
+                    return
+
+                # يختار أول ابن غير مشغول حالياً؛ وإذا الكل مشغول يدخل الابن #1 (أو الأقل ضغطاً)
+                current_vc = guild.voice_client
+                already_busy = current_vc is not None and current_vc.is_connected() and current_vc.channel.id != vc.id
+                if already_busy and BOT_INDEX != 2:
+                    return
+
+                await force_join_and_panel(guild, vc, fb)
+            except Exception as exc:
+                print(f"[Dispatch Error] {exc}")
+            return
+
+    await bot.process_commands(message)
+
+
+@bot.event
 async def on_ready():
     bot.add_view(JoinEntryView())
-    if BOT_ROLE == "player" and not auto_refresh_panels.is_running():
+    if BOT_ROLE == "child" and not auto_refresh_panels.is_running():
         auto_refresh_panels.start()
-    print(f"Logged in as {bot.user} ({bot.user.id}) | role={BOT_ROLE}")
+    print(f"Logged in as {bot.user} ({bot.user.id}) | role={BOT_ROLE} index={BOT_INDEX}")
 
 
 bot.run(os.environ["DISCORD_BOT_TOKEN"])
