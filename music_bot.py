@@ -82,7 +82,7 @@ class MusicBot(commands.Bot):
 
     async def connect_vc(self, guild, channel):
         load_opus()
-        existing = guild.voice_client
+        guild = self.get_guild(guild.id); channel = guild.get_channel(channel.id); existing = guild.voice_client
         if existing and existing.is_connected():
             if existing.channel != channel:
                 await existing.move_to(channel)
