@@ -4,6 +4,7 @@ import ctypes.util
 import glob
 import json
 import os
+import time
 import discord
 from discord.ext import commands, tasks
 import yt_dlp
@@ -33,6 +34,7 @@ guild_current: dict[int, dict | None] = {}
 guild_loops: dict[int, bool] = {}
 guild_panels: dict[int, discord.Message] = {}
 guild_panel_targets: dict[int, tuple[int, int]] = {}
+guild_play_started: dict[int, float] = {}
 bus_listener_task: asyncio.Task | None = None
 _opus_logged = False
 
@@ -297,12 +299,17 @@ async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.
         return
 
     src = discord.FFmpegPCMAudio(stream_url, **FFMPEG_OPTIONS)
+    started_at = time.monotonic()
+    guild_play_started[guild.id] = started_at
 
     def _after(err):
+        elapsed = time.monotonic() - started_at
         if err:
-            print(f"[Audio Error] {err}", flush=True)
+            print(f"[Audio Error] {err} (after {elapsed:.1f}s)", flush=True)
         else:
-            print(f"[Audio Done] {track['title']}", flush=True)
+            print(f"[Audio Done] {track['title']} (after {elapsed:.1f}s)", flush=True)
+            if elapsed < 3.0:
+                print("[Audio Warning] Stream ended under 3s; check Discord voice encryption/DAVE or track URL", flush=True)
         asyncio.run_coroutine_threadsafe(play_next(guild, vc, tc), bot.loop)
 
     client_vc.play(src, after=_after)
@@ -440,6 +447,7 @@ class ControlView(discord.ui.View):
         guild_queues[gid] = []
         guild_current.pop(gid, None)
         guild_panel_targets.pop(gid, None)
+        guild_play_started.pop(gid, None)
         if interaction.guild.voice_client:
             await interaction.guild.voice_client.disconnect()
         msg = guild_panels.pop(gid, None)
