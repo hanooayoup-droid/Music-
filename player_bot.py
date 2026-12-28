@@ -80,7 +80,7 @@ async def child_bus_listener():
         except asyncio.CancelledError:
             break
         except Exception as e:
-            print(f"[Child Bus #{BOT_INDEX}] {e}")
+            print(f"[Child Bus #{BOT_INDEX}] {e}", flush=True)
             await asyncio.sleep(2)
 
 
@@ -107,13 +107,13 @@ def _extract_soundcloud_sync(query: str) -> dict:
 
     search_opts = {**base_opts, "extract_flat": True}
     with yt_dlp.YoutubeDL(search_opts) as ydl:
-        search_data = ydl.extract_info(f"scsearch8:{clean}", download=False)
+        search_data = ydl.extract_info(f"scsearch12:{clean}", download=False)
 
     entries = [e for e in ((search_data or {}).get("entries") or []) if e]
     if not entries:
         raise RuntimeError("لم يتم العثور على نتيجة في SoundCloud.")
 
-    last_error = None
+    errors: list[str] = []
     for entry in entries:
         candidate = entry.get("url") or entry.get("webpage_url")
         if not candidate:
@@ -127,11 +127,12 @@ def _extract_soundcloud_sync(query: str) -> dict:
                     "url": info["url"],
                 }
         except Exception as exc:
-            last_error = exc
-            if "DRM" in str(exc):
-                continue
+            msg = f"{type(exc).__name__}: {exc}".strip()
+            if msg not in errors:
+                errors.append(msg)
 
-    raise RuntimeError(str(last_error) if last_error else "كل النتائج محمية بـ DRM أو غير متاحة.")
+    summary = " | ".join(errors[-2:]) if errors else "لا توجد روابط قابلة للتشغيل في نتائج SoundCloud."
+    raise RuntimeError(summary)
 
 
 async def fetch_audio(query: str) -> dict:
@@ -193,7 +194,7 @@ async def play_next(guild: discord.Guild, vc: discord.VoiceChannel, tc: discord.
 
     def _after(err):
         if err:
-            print(f"[Audio Error] {err}")
+            print(f"[Audio Error] {err}", flush=True)
         asyncio.run_coroutine_threadsafe(play_next(guild, vc, tc), bot.loop)
 
     client_vc.play(src, after=_after)
@@ -277,8 +278,9 @@ class SearchModal(discord.ui.Modal):
             title = await enqueue_and_play(interaction.guild, target_vc, interaction.channel, query)
             await interaction.followup.send(f"تم التشغيل: **{title}**", ephemeral=True)
         except Exception as e:
-            print(f"[Search Error] {e}")
-            await interaction.followup.send(f"تعذر التشغيل: {str(e)[:180]}", ephemeral=True)
+            detail = f"{type(e).__name__}: {e}".strip()
+            print(f"[Search Error] {detail}", flush=True)
+            await interaction.followup.send(f"تعذر التشغيل: {detail[:180]}", ephemeral=True)
 
 
 class ControlView(discord.ui.View):
@@ -399,7 +401,7 @@ async def on_ready():
             auto_refresh.start()
         if bus_listener_task is None or bus_listener_task.done():
             bus_listener_task = bot.loop.create_task(child_bus_listener())
-    print(f"Ready: {bot.user} | role={BOT_ROLE} | idx={BOT_INDEX} | source=soundcloud")
+    print(f"Ready: {bot.user} | role={BOT_ROLE} | idx={BOT_INDEX} | source=soundcloud", flush=True)
 
 
 bot.run(os.environ["DISCORD_BOT_TOKEN"])
