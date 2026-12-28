@@ -35,6 +35,7 @@ guild_current: dict[int, dict | None] = {}
 guild_loops: dict[int, bool] = {}
 guild_panels: dict[int, discord.Message] = {}
 guild_panel_targets: dict[int, tuple[int, int]] = {}
+bus_listener_task: asyncio.Task | None = None
 
 
 async def safe_reply(interaction: discord.Interaction, text: str, ephemeral: bool = True):
@@ -84,6 +85,8 @@ async def child_bus_listener():
                     tc = guild.get_channel(int(p["tc_id"])) or vc
                     if isinstance(vc, discord.VoiceChannel):
                         asyncio.create_task(child_join(guild, vc, tc))
+        except asyncio.CancelledError:
+            break
         except Exception as e:
             print(f"[Child Bus #{BOT_INDEX}] {e}")
             await asyncio.sleep(2)
@@ -346,11 +349,13 @@ async def play_cmd(ctx: commands.Context, *, query: str):
 
 @bot.event
 async def on_ready():
+    global bus_listener_task
     bot.add_view(EntryView())
     if BOT_ROLE == "child":
         if not auto_refresh.is_running():
             auto_refresh.start()
-        bot.loop.create_task(child_bus_listener())
+        if bus_listener_task is None or bus_listener_task.done():
+            bus_listener_task = bot.loop.create_task(child_bus_listener())
     print(f"Ready: {bot.user} | role={BOT_ROLE} | idx={BOT_INDEX}")
 
 
