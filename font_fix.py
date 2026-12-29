@@ -8,15 +8,16 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def _local_fonts():
-    files = glob.glob(os.path.join(_HERE, "fonts", "*.ttf")) + glob.glob(
-        os.path.join(_HERE, "fonts", "*.otf")
-    )
+    files = []
+    for folder in (_HERE, os.path.join(_HERE, "fonts")):
+        files += glob.glob(os.path.join(folder, "*.ttf"))
+        files += glob.glob(os.path.join(folder, "*.otf"))
 
     def rank(p):
         n = os.path.basename(p).lower()
-        if "bold" in n and "semi" not in n and "extra" not in n:
+        if "700" in n or ("bold" in n and "semi" not in n and "extra" not in n):
             return 0
-        if "regular" in n or n.endswith("arabic.ttf"):
+        if "400" in n or "regular" in n:
             return 1
         return 2
 
