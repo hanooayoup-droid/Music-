@@ -129,25 +129,20 @@ GLOBAL_HUB = None
 ACTIVE_HUBS_BY_GUILD: dict[int, "MusicHubManager"] = {}
 
 
-async def _edit_message_with_file(
-    msg: discord.Message,
+async def _replace_message_with_file(
+    channel: discord.TextChannel,
+    old_msg: discord.Message | None,
     file: discord.File | None,
     view: discord.ui.View,
-):
-    if file is None:
-        await msg.edit(view=view)
-        return
-    try:
-        await msg.edit(file=file, view=view)
-        return
-    except TypeError:
-        pass
-    try:
-        await msg.edit(files=[file], view=view)
-        return
-    except TypeError:
-        pass
-    await msg.edit(attachments=[], file=file, view=view)
+) -> discord.Message | None:
+    if old_msg is not None:
+        try:
+            await old_msg.delete()
+        except Exception:
+            pass
+    if file is not None:
+        return await channel.send(file=file, view=view)
+    return await channel.send(view=view)
 
 
 def load_child_tokens_from_env(max_slots: int = HUB_BOT_COUNT) -> list[tuple[int, str]]:
@@ -591,6 +586,7 @@ def new_state():
         "panel_lock": None,
         "ticker_task": None,
         "idle_task": None,
+        "summon_grace_until": 0.0,
         "switching_track": False,
         "play_lock": None,
         "play_generation": 0,
@@ -846,16 +842,20 @@ class MusicHubManager:
             if target is None:
                 return
             msg = await self._resolve_saved_message(target)
-            if msg is None:
-                return
 
             banner_bytes = await asyncio.to_thread(self.build_banner_bytes)
             if not banner_bytes:
                 return
             file = discord.File(io.BytesIO(banner_bytes), filename="hub_banner.png")
             try:
-                await _edit_message_with_file(msg, file, HubSummonView(self))
-                _save_hub_state(target.id, msg.id)
+                self.panel_message = await _replace_message_with_file(
+                    target,
+                    msg,
+                    file,
+                    HubSummonView(self),
+                )
+                if self.panel_message is not None:
+                    _save_hub_state(target.id, self.panel_message.id)
             except Exception as exc:
                 print(f"[HUB EDIT ERROR] {exc}", flush=True)
 
@@ -865,21 +865,16 @@ class MusicHubManager:
             banner_bytes = await asyncio.to_thread(self.build_banner_bytes)
             file = discord.File(io.BytesIO(banner_bytes), filename="hub_banner.png") if banner_bytes else None
 
-            msg = await self._resolve_saved_message(channel)
-            if msg is not None:
-                try:
-                    await _edit_message_with_file(msg, file, HubSummonView(self))
-                    _save_hub_state(channel.id, msg.id)
-                    return
-                except Exception:
-                    pass
-
+            old_msg = await self._resolve_saved_message(channel)
             try:
-                if file is not None:
-                    self.panel_message = await channel.send(file=file, view=HubSummonView(self))
-                else:
-                    self.panel_message = await channel.send(view=HubSummonView(self))
-                _save_hub_state(channel.id, self.panel_message.id)
+                self.panel_message = await _replace_message_with_file(
+                    channel,
+                    old_msg,
+                    file,
+                    HubSummonView(self),
+                )
+                if self.panel_message is not None:
+                    _save_hub_state(channel.id, self.panel_message.id)
             except Exception as exc:
                 print(f"[HUB PANEL ERROR] {exc}", flush=True)
 
@@ -939,7 +934,11 @@ class MusicHubManager:
         active_ch = after_ch or before_ch
         if isinstance(active_ch, discord.VoiceChannel):
             humans = [m for m in active_ch.members if not m.bot]
-            if not humans and st["busy"]:
+            bot_ref: MusicBot | None = st.get("bot_ref")
+            grace = 0.0
+            if bot_ref is not None:
+                grace = bot_ref._state(guild.id).get("summon_grace_until", 0.0)
+            if not humans and st["busy"] and time.monotonic() >= grace:
                 if st["leave_fn"]:
                     try:
                         await st["leave_fn"](guild)
@@ -1053,11 +1052,14 @@ class MusicBot(commands.Bot):
         channel = vc.channel
         if before.channel != channel and after.channel != channel:
             return
-        humans = [m for m in channel.members if not m.bot]
-        if not humans:
-            await self.leave_guild(guild.id)
-            return
         state = self._state(guild.id)
+        humans = [m for m in channel.members if not m.bot]
+        if humans:
+            if state.get("idle_task") and not state["idle_task"].done():
+                state["idle_task"].cancel()
+            return
+        if time.monotonic() < state.get("summon_grace_until", 0.0):
+            return
         if state.get("idle_task") and not state["idle_task"].done():
             state["idle_task"].cancel()
         state["idle_task"] = asyncio.create_task(self._check_empty_after_delay(guild.id, channel.id))
@@ -1078,15 +1080,19 @@ class MusicBot(commands.Bot):
             state["paused_elapsed"] = 0
             state["paused"] = False
             state["panel_voice_channel_id"] = new_channel.id
-            await self.render_panel(guild_id, voice_channel=new_channel, replace_old=False)
+            await self.render_panel(guild_id, voice_channel=new_channel, replace_old=True)
             if not [m for m in new_channel.members if not m.bot]:
-                await self.leave_guild(guild_id)
+                state["idle_task"] = asyncio.create_task(self._check_empty_after_delay(guild_id, new_channel.id))
         finally:
             state["switching_track"] = False
 
     async def _check_empty_after_delay(self, guild_id: int, channel_id: int):
         try:
-            await asyncio.sleep(0.1)
+            state = self._state(guild_id)
+            grace = state.get("summon_grace_until", 0.0)
+            if time.monotonic() < grace:
+                await asyncio.sleep(max(0.1, grace - time.monotonic()))
+            await asyncio.sleep(1.5)
             guild = self.get_guild(guild_id)
             if not guild or not guild.voice_client:
                 return
@@ -1179,13 +1185,13 @@ class MusicBot(commands.Bot):
                     st = self._state(guild_id)
                     if not st.get("current"):
                         continue
-                    await self.render_panel(guild_id, voice_channel=vc.channel, replace_old=False)
+                    await self.render_panel(guild_id, voice_channel=vc.channel, replace_old=True)
             except asyncio.CancelledError:
                 return
 
         state["ticker_task"] = asyncio.create_task(_ticker())
 
-    async def render_panel(self, guild_id: int, voice_channel=None, replace_old: bool = False):
+    async def render_panel(self, guild_id: int, voice_channel=None, replace_old: bool = True):
         state = self._state(guild_id)
         guild = self.get_guild(guild_id)
         if not guild:
@@ -1194,33 +1200,21 @@ class MusicBot(commands.Bot):
             state["panel_voice_channel_id"] = voice_channel.id
 
         target_ch = voice_channel or self._get_voice_chat_channel(guild, state)
-        if not target_ch:
+        if not isinstance(target_ch, discord.TextChannel):
             return
 
         async with state["panel_lock"]:
             card_bytes = await asyncio.to_thread(build_player_card_bytes, state)
             file = discord.File(io.BytesIO(card_bytes), filename="player_card.png") if card_bytes else None
 
-            msg = state.get("panel_message")
-            if msg is not None and not replace_old and msg.channel.id == target_ch.id:
-                try:
-                    await _edit_message_with_file(msg, file, PlayerView(self, guild_id))
-                    return msg
-                except Exception as exc:
-                    print(f"[PANEL EDIT FAILED] {exc}", flush=True)
-
-            if msg is not None and replace_old:
-                try:
-                    await msg.delete()
-                except Exception:
-                    pass
-                state["panel_message"] = None
-
+            old_msg = state.get("panel_message") if replace_old else None
             try:
-                if file is not None:
-                    msg = await target_ch.send(file=file, view=PlayerView(self, guild_id))
-                else:
-                    msg = await target_ch.send(view=PlayerView(self, guild_id))
+                msg = await _replace_message_with_file(
+                    target_ch,
+                    old_msg,
+                    file,
+                    PlayerView(self, guild_id),
+                )
                 state["panel_message"] = msg
                 return msg
             except Exception as exc:
@@ -1231,14 +1225,15 @@ class MusicBot(commands.Bot):
         state = self._state(guild.id)
         state["switching_track"] = False
         state["play_lock"] = asyncio.Lock()
+        state["summon_grace_until"] = time.monotonic() + 5.0
         vc = await self.connect_vc(guild, channel)
         hub = self.hub or ACTIVE_HUBS_BY_GUILD.get(guild.id) or GLOBAL_HUB
         if hub is not None and self.slot is not None:
             hub.mark_busy(self.slot, guild.id, channel.id)
-        await self.render_panel(guild.id, voice_channel=channel, replace_old=False)
+        if isinstance(text_channel, discord.TextChannel):
+            await self.render_panel(guild.id, voice_channel=text_channel, replace_old=True)
         self._start_panel_ticker(guild.id)
-        if not [m for m in channel.members if not m.bot]:
-            await self.leave_guild(guild.id)
+        state["idle_task"] = asyncio.create_task(self._check_empty_after_delay(guild.id, channel.id))
         return vc
 
     async def play_item(
@@ -1314,7 +1309,10 @@ class MusicBot(commands.Bot):
                 state["skip_streak"] = 0
                 self._start_panel_ticker(guild_id)
                 print(f"[PLAYING] {item['title']}", flush=True)
-                asyncio.create_task(self.render_panel(guild_id, voice_channel=vc.channel, replace_old=False))
+                panel_msg = state.get("panel_message")
+                panel_ch = panel_msg.channel if panel_msg else None
+                if isinstance(panel_ch, discord.TextChannel):
+                    asyncio.create_task(self.render_panel(guild_id, voice_channel=panel_ch, replace_old=True))
             except Exception as exc:
                 err_msg = str(exc)
                 if "DRM protected" in err_msg:
@@ -1349,7 +1347,10 @@ class MusicBot(commands.Bot):
         state["paused_elapsed"] = 0
         state["paused"] = False
         state["skip_streak"] = 0
-        await self.render_panel(guild_id, voice_channel=guild.voice_client.channel, replace_old=True)
+        panel_msg = state.get("panel_message")
+        panel_ch = panel_msg.channel if panel_msg else None
+        if isinstance(panel_ch, discord.TextChannel):
+            await self.render_panel(guild_id, voice_channel=panel_ch, replace_old=True)
 
     async def replace_search_queue(self, guild_id, query, voice_channel=None, requester=None):
         async with SEARCH_SEMAPHORE:
@@ -1371,7 +1372,6 @@ class MusicBot(commands.Bot):
                 first_item = state["queue"].pop(0)
                 await self.play_item(guild_id, first_item, requester=requester)
                 return results
-        await self.render_panel(guild_id, voice_channel=voice_channel, replace_old=False)
         return results
 
 
@@ -1494,7 +1494,6 @@ class PlayerView(discord.ui.View):
             s["paused"] = True
             if s.get("started_at"):
                 s["paused_elapsed"] = int(time.monotonic() - s["started_at"])
-            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, replace_old=False))
             msg = "تم الإيقاف المؤقت."
         else:
             msg = "ما في تشغيل حالي."
@@ -1516,7 +1515,6 @@ class PlayerView(discord.ui.View):
             vc.resume()
             s["paused"] = False
             s["started_at"] = time.monotonic() - float(s.get("paused_elapsed") or 0)
-            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, replace_old=False))
             msg = "تم الاستئناف."
         else:
             msg = "التشغيل غير متوقف مؤقتاً."
@@ -1537,8 +1535,6 @@ class PlayerView(discord.ui.View):
         vc = interaction.guild.voice_client if interaction.guild else None
         if vc and vc.source and hasattr(vc.source, "volume"):
             vc.source.volume = s["volume"]
-        if vc and vc.channel:
-            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, replace_old=False))
         await interaction.followup.send(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
 
     @discord.ui.button(
@@ -1556,8 +1552,6 @@ class PlayerView(discord.ui.View):
         vc = interaction.guild.voice_client if interaction.guild else None
         if vc and vc.source and hasattr(vc.source, "volume"):
             vc.source.volume = s["volume"]
-        if vc and vc.channel:
-            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, replace_old=False))
         await interaction.followup.send(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
 
     @discord.ui.button(
@@ -1614,8 +1608,10 @@ class PlayerView(discord.ui.View):
     async def refresh(self, button, interaction):
         gid = self._gid(interaction)
         await interaction.response.defer(ephemeral=True)
-        vc_ch = interaction.guild.voice_client.channel if interaction.guild and interaction.guild.voice_client else None
-        await self.bot.render_panel(gid, voice_channel=vc_ch, replace_old=False)
+        panel_msg = self.bot._state(gid).get("panel_message")
+        panel_ch = panel_msg.channel if panel_msg else None
+        if isinstance(panel_ch, discord.TextChannel):
+            await self.bot.render_panel(gid, voice_channel=panel_ch, replace_old=True)
         await interaction.followup.send("تم تحديث اللوحة.", ephemeral=True)
 
 
@@ -1706,9 +1702,10 @@ async def run_sudanship_hub():
         )
 
     async def _voice_watchdog():
-        await asyncio.sleep(8)
+        await asyncio.sleep(12)
         while True:
             changed = False
+            now = time.monotonic()
             for slot, st in hub.slots.items():
                 if not st["busy"]:
                     continue
@@ -1718,6 +1715,9 @@ async def run_sudanship_hub():
                 if not guild_id or not channel_id or bot_ref is None or bot_ref.is_closed():
                     hub.mark_free(slot)
                     changed = True
+                    continue
+                state = bot_ref._state(guild_id)
+                if now < state.get("summon_grace_until", 0.0):
                     continue
                 guild = bot_ref.get_guild(guild_id)
                 ch = guild.get_channel(channel_id) if guild else None
@@ -1734,7 +1734,7 @@ async def run_sudanship_hub():
                     changed = True
             if changed:
                 hub.schedule_edit()
-            await asyncio.sleep(15)
+            await asyncio.sleep(20)
 
     async def _periodic_hub_sync():
         await asyncio.sleep(10)
