@@ -95,6 +95,7 @@ HUB_BANNER_PATH = os.getenv("HUB_BANNER_PATH", "assets/hub_banner.jpg").strip()
 HUB_AVATARS_DIR = os.getenv("HUB_AVATARS_DIR", "assets/avatars").strip()
 PLAYER_CARD_PATH = os.getenv("PLAYER_CARD_PATH", "assets/player_card.jpg").strip()
 HUB_STATE_FILE = os.getenv("HUB_STATE_FILE", "/tmp/sudanship_hub_state.json").strip()
+MUSIC_LOG_FILE = os.getenv("MUSIC_LOG_FILE", "/tmp/sudanship_music_log.json").strip()
 HUB_BOT_COUNT = int(os.getenv("HUB_BOT_COUNT", "10"))
 HUB_AVATAR_SCALE = float(os.getenv("HUB_AVATAR_SCALE", "0.068"))
 
@@ -568,15 +569,21 @@ def _download_bytes(url: str) -> bytes | None:
     return None
 
 
+def _font_candidates() -> list[str]:
+    return [
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/noto/NotoEmoji-Regular.ttf",
+        "/usr/share/fonts/truetype/unifont/unifont.otf",
+    ]
+
+
 def _load_font(size: int):
     if not PIL_AVAILABLE:
         return None
-    candidates = [
-        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
-    ]
-    for path in candidates:
+    for path in _font_candidates():
         if os.path.exists(path):
             key = (path, size)
             if key in FONT_CACHE:
@@ -588,6 +595,30 @@ def _load_font(size: int):
             except Exception:
                 pass
     return ImageFont.load_default()
+
+
+def _sanitize_for_canvas(text: str) -> str:
+    if not text:
+        return ""
+    # إزالة الأحرف التحكمية والزخارف التي تظهر كمربعات عند غياب الغليف
+    cleaned = "".join(ch for ch in text if ch.isprintable())
+    cleaned = re.sub(r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufe0e\ufe0f]", "", cleaned)
+    # إبقاء الحروف العربية واللاتينية والأرقام وعلامات الترقيم الشائعة فقط
+    safe_chars = []
+    for ch in cleaned:
+        code = ord(ch)
+        if (
+            ch.isalnum()
+            or ch in " _-|–—:.,!?/@&+()[]'\"،؛"
+            or (0x0600 <= code <= 0x06FF)
+            or (0x0750 <= code <= 0x077F)
+            or (0x08A0 <= code <= 0x08FF)
+            or (0xFB50 <= code <= 0xFDFF)
+            or (0xFE70 <= code <= 0xFEFF)
+        ):
+            safe_chars.append(ch)
+    result = " ".join("".join(safe_chars).split()).strip()
+    return result or "member"
 
 
 def _resolve_existing_image(path: str) -> str | None:
@@ -639,7 +670,7 @@ def build_player_card_bytes(state: dict) -> bytes | None:
     w, h = base_card.size
 
     item = state.get("current") or {}
-    requester_name = state.get("requester_name") or "member"
+    requester_name = _sanitize_for_canvas(state.get("requester_name") or "member")
     requester_avatar = state.get("requester_avatar_bytes")
     thumb_bytes = state.get("current_thumb_bytes")
 
@@ -680,8 +711,8 @@ def build_player_card_bytes(state: dict) -> bytes | None:
     req_x = av_x + av_size + 12
     draw.text((req_x, av_y + 6), f"Playing by @{requester_name}", fill=(255, 250, 245, 255), font=font_small)
 
-    title_txt = (item.get("title") or "No track playing")[:48]
-    artist_txt = (item.get("uploader") or "")[:40]
+    title_txt = _sanitize_for_canvas(item.get("title") or "No track playing")[:48]
+    artist_txt = _sanitize_for_canvas(item.get("uploader") or "")[:40]
     text_right_x = int(w * 0.965)
 
     title_bbox = draw.textbbox((0, 0), title_txt, font=font_title)
@@ -764,28 +795,49 @@ def new_state():
     }
 
 
-def _save_hub_state(channel_id: int | None, message_id: int | None):
-    if not HUB_STATE_FILE or not channel_id or not message_id:
+def _save_json_file(path: str, payload: dict):
+    if not path:
         return
     try:
-        parent = os.path.dirname(HUB_STATE_FILE)
+        parent = os.path.dirname(path)
         if parent:
             os.makedirs(parent, exist_ok=True)
-        with open(HUB_STATE_FILE, "w", encoding="utf-8") as f:
-            json.dump({"channel_id": channel_id, "message_id": message_id}, f)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
     except Exception:
         pass
 
 
-def _load_hub_state() -> tuple[int | None, int | None]:
-    if not HUB_STATE_FILE or not os.path.exists(HUB_STATE_FILE):
-        return None, None
+def _load_json_file(path: str) -> dict:
+    if not path or not os.path.exists(path):
+        return {}
     try:
-        with open(HUB_STATE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data.get("channel_id"), data.get("message_id")
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f) or {}
     except Exception:
-        return None, None
+        return {}
+
+
+def _save_hub_state(channel_id: int | None, message_id: int | None):
+    if channel_id and message_id:
+        _save_json_file(HUB_STATE_FILE, {"channel_id": channel_id, "message_id": message_id})
+
+
+def _load_hub_state() -> tuple[int | None, int | None]:
+    data = _load_json_file(HUB_STATE_FILE)
+    return data.get("channel_id"), data.get("message_id")
+
+
+def _save_music_log_channel(guild_id: int, channel_id: int):
+    data = _load_json_file(MUSIC_LOG_FILE)
+    data[str(guild_id)] = channel_id
+    _save_json_file(MUSIC_LOG_FILE, data)
+
+
+def _load_music_log_channel(guild_id: int) -> int | None:
+    data = _load_json_file(MUSIC_LOG_FILE)
+    val = data.get(str(guild_id))
+    return int(val) if val else None
 
 
 def build_queue_embed(items: list[dict], title: str = "sudanship | MusicBot") -> discord.Embed:
@@ -828,6 +880,7 @@ class MusicHubManager:
                 "summon_fn": None,
                 "return_fn": None,
                 "leave_fn": None,
+                "audio_lock": asyncio.Lock(),
             }
             for i in range(1, bot_count + 1)
         }
@@ -1080,6 +1133,38 @@ class MusicHubManager:
             except Exception as exc:
                 print(f"[HUB PANEL ERROR] {exc}", flush=True)
 
+    async def emit_music_log(
+        self,
+        guild: discord.Guild,
+        item: dict,
+        slot: int | None,
+        voice_channel_name: str,
+        requester: discord.Member | discord.User | None = None,
+    ):
+        log_ch_id = _load_music_log_channel(guild.id)
+        if not log_ch_id:
+            return
+        ch = guild.get_channel(log_ch_id)
+        if not isinstance(ch, discord.TextChannel) and self.parent_bot:
+            ch = self.parent_bot.get_channel(log_ch_id)
+        if not isinstance(ch, discord.TextChannel):
+            return
+
+        embed = discord.Embed(title="sudanship | لوق ميوزك", color=0x5C3A28)
+        embed.add_field(name="الأغنية", value=item.get("title") or "غير معروف", inline=False)
+        embed.add_field(name="المشغّل", value=requester.mention if requester else "تلقائي", inline=True)
+        embed.add_field(name="البوت / المسار", value=f"Slot #{slot or '-'}", inline=True)
+        embed.add_field(name="الروم", value=voice_channel_name or "-", inline=True)
+        embed.add_field(name="المصدر", value=(item.get("source") or "auto").upper(), inline=True)
+        dur = fmt_time(item.get("duration")) if item.get("duration") else "LIVE"
+        embed.add_field(name="المدة", value=dur, inline=True)
+        if item.get("thumbnail"):
+            embed.set_thumbnail(url=item["thumbnail"])
+        try:
+            await ch.send(embed=embed)
+        except Exception as exc:
+            print(f"[MUSIC LOG ERROR] {exc}", flush=True)
+
     async def handle_summon_interaction(self, interaction: discord.Interaction):
         if not await safe_defer(interaction, ephemeral=True):
             return
@@ -1205,6 +1290,12 @@ class MusicBot(commands.Bot):
         if st.get("panel_lock") is None:
             st["panel_lock"] = asyncio.Lock()
         return st
+
+    def _slot_audio_lock(self) -> asyncio.Lock:
+        hub = self.hub or GLOBAL_HUB
+        if hub and self.slot and self.slot in hub.slots:
+            return hub.slots[self.slot]["audio_lock"]
+        return asyncio.Lock()
 
     async def on_ready(self):
         if not self._views_registered:
@@ -1374,7 +1465,10 @@ class MusicBot(commands.Bot):
                 await existing.disconnect(force=True)
             except Exception:
                 pass
-        return await channel.connect(timeout=20, reconnect=True)
+        # تأخير بسيط مرتبط برقم البوت لتخفيف ضغط الاتصال المتزامن
+        if self.slot:
+            await asyncio.sleep(min(1.5, (self.slot % 4) * 0.25))
+        return await channel.connect(timeout=25, reconnect=True)
 
     def _get_voice_chat_channel(self, guild, state):
         if guild.voice_client and guild.voice_client.channel:
@@ -1516,7 +1610,7 @@ class MusicBot(commands.Bot):
         gen = state["play_generation"]
         state["stopped_manually"] = False
 
-        async with state["play_lock"]:
+        async with state["play_lock"], self._slot_audio_lock():
             if gen != state["play_generation"]:
                 return
             state["switching_track"] = True
@@ -1591,6 +1685,19 @@ class MusicBot(commands.Bot):
                 state["skip_streak"] = 0
                 self._start_panel_ticker(guild_id)
                 print(f"[PLAYING] {resolved_item['title']} [{resolved_item.get('source', '')}]", flush=True)
+
+                hub = self.hub or ACTIVE_HUBS_BY_GUILD.get(guild.id) or GLOBAL_HUB
+                if hub is not None and seek_sec == 0:
+                    asyncio.create_task(
+                        hub.emit_music_log(
+                            guild=guild,
+                            item=resolved_item,
+                            slot=self.slot,
+                            voice_channel_name=vc.channel.name if vc.channel else "-",
+                            requester=requester,
+                        )
+                    )
+
                 asyncio.create_task(self.render_panel(guild_id, voice_channel=vc.channel, replace_old=True))
             except Exception as exc:
                 print(f"[PLAY ERROR] {exc}", flush=True)
@@ -2073,6 +2180,19 @@ async def run_sudanship_hub():
     async def panel_ar(ctx: commands.Context):
         if isinstance(ctx.channel, discord.TextChannel):
             await hub.ensure_panel_from_command(ctx.channel)
+
+    @parent_bot.command(name="لوق")
+    @commands.has_permissions(administrator=True)
+    async def log_ar(ctx: commands.Context, *, arg: str = ""):
+        if not ctx.guild or not isinstance(ctx.channel, discord.TextChannel):
+            return
+        if arg.strip() == "ميوزك":
+            _save_music_log_channel(ctx.guild.id, ctx.channel.id)
+            await ctx.reply(f"تم تعيين لوق الميوزك إلى {ctx.channel.mention}.")
+        else:
+            cur_id = _load_music_log_channel(ctx.guild.id)
+            cur_txt = f"<#{cur_id}>" if cur_id else "غير محدد"
+            await ctx.reply(f"استخدم `!لوق ميوزك` لتعيين قناة اللوق الحالية. القناة الحالية: {cur_txt}")
 
     @parent_bot.event
     async def on_ready():
