@@ -92,6 +92,9 @@ SLOT_LAYOUT = [
     (0.885, 0.505, 0.042),
 ]
 
+GLOBAL_HUB = None
+ACTIVE_HUBS_BY_GUILD: dict[int, "MusicHubManager"] = {}
+
 
 def load_child_tokens_from_env(max_slots: int = HUB_BOT_COUNT) -> list[tuple[int, str]]:
     tokens: list[tuple[int, str]] = []
@@ -508,6 +511,7 @@ class MusicHubManager:
         avatars_dir: str = HUB_AVATARS_DIR,
         bot_count: int = HUB_BOT_COUNT,
     ):
+        global GLOBAL_HUB
         self.base_banner_path = base_banner_path
         self.avatars_dir = avatars_dir
         self.bot_count = bot_count
@@ -528,6 +532,7 @@ class MusicHubManager:
         self.panel_message: discord.Message | None = None
         self.panel_channel: discord.TextChannel | None = None
         self._lock = asyncio.Lock()
+        GLOBAL_HUB = self
 
     def register_worker(
         self,
@@ -537,6 +542,7 @@ class MusicHubManager:
         return_fn: Callable[[discord.Guild, discord.VoiceChannel], Awaitable[None]],
         leave_fn: Callable[[discord.Guild], Awaitable[None]],
         avatar_url: str | None = None,
+        guild_id: int | None = None,
     ):
         st = self.slots[slot]
         st["bot_user_id"] = bot_user_id
@@ -545,6 +551,8 @@ class MusicHubManager:
         st["leave_fn"] = leave_fn
         if avatar_url:
             st["avatar_url"] = avatar_url
+        if guild_id is not None:
+            ACTIVE_HUBS_BY_GUILD[guild_id] = self
 
     async def sync_bot_avatar(self, slot: int, bot: commands.Bot):
         if bot.user is None:
@@ -563,6 +571,7 @@ class MusicHubManager:
         st["busy"] = True
         st["guild_id"] = guild_id
         st["channel_id"] = channel_id
+        ACTIVE_HUBS_BY_GUILD[guild_id] = self
 
     def mark_free(self, slot: int):
         st = self.slots[slot]
@@ -690,16 +699,22 @@ class MusicHubManager:
                 self.panel_message = await target.send(embed=embed, view=HubSummonView(self))
 
     async def handle_summon_interaction(self, interaction: discord.Interaction):
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.defer(ephemeral=True)
+        except Exception:
+            return
+
         member = interaction.user
         if not interaction.guild or not isinstance(member, discord.Member):
             return
         if not member.voice or not isinstance(member.voice.channel, discord.VoiceChannel):
-            await interaction.response.send_message("ادخل روم صوتي أولاً.", ephemeral=True)
+            await interaction.followup.send("ادخل روم صوتي أولاً.", ephemeral=True)
             return
 
         slot = self.find_free_slot()
         if slot is None:
-            await interaction.response.send_message("جميع البوتات مشغولة حالياً.", ephemeral=True)
+            await interaction.followup.send("جميع البوتات مشغولة حالياً.", ephemeral=True)
             if interaction.message and self.panel_channel and interaction.message.channel.id != self.panel_channel.id:
                 try:
                     await interaction.message.delete()
@@ -707,7 +722,6 @@ class MusicHubManager:
                     pass
             return
 
-        await interaction.response.defer(ephemeral=True)
         st = self.slots[slot]
         voice_channel = member.voice.channel
         text_channel = interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None
@@ -765,10 +779,18 @@ class HubSummonView(discord.ui.View):
         custom_id="sudanship:hub_summon",
     )
     async def summon(self, button: discord.ui.Button, interaction: discord.Interaction):
-        if self.hub is not None:
-            await self.hub.handle_summon_interaction(interaction)
-        else:
-            await interaction.response.send_message("النظام قيد التهيئة.", ephemeral=True)
+        guild_id = interaction.guild.id if interaction.guild else None
+        hub = (
+            self.hub
+            or (ACTIVE_HUBS_BY_GUILD.get(guild_id) if guild_id else None)
+            or getattr(interaction.client, "hub", None)
+            or GLOBAL_HUB
+        )
+        if hub is None:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("النظام قيد التهيئة.", ephemeral=True)
+            return
+        await hub.handle_summon_interaction(interaction)
 
 
 class SummonView(HubSummonView):
@@ -798,12 +820,12 @@ class MusicBot(commands.Bot):
     async def on_ready(self):
         if not self._views_registered:
             self.add_view(PlayerView(self, guild_id=0))
-            if self.hub is not None:
-                self.add_view(HubSummonView(self.hub))
+            self.add_view(HubSummonView(self.hub or GLOBAL_HUB))
             self._views_registered = True
 
         if self.hub is not None and self.slot is not None and self.user is not None:
             avatar_url = self.user.display_avatar.with_format("png").with_size(256).url
+            guild_ids = [g.id for g in self.guilds]
             self.hub.register_worker(
                 slot=self.slot,
                 bot_user_id=self.user.id,
@@ -811,6 +833,7 @@ class MusicBot(commands.Bot):
                 return_fn=self.connect_vc,
                 leave_fn=self.leave_guild,
                 avatar_url=avatar_url,
+                guild_id=guild_ids[0] if guild_ids else None,
             )
             asyncio.create_task(self.hub.sync_bot_avatar(self.slot, self))
 
@@ -823,14 +846,15 @@ class MusicBot(commands.Bot):
     async def on_voice_state_update(self, member, before, after):
         guild = member.guild
         vc = guild.voice_client
+        hub = self.hub or ACTIVE_HUBS_BY_GUILD.get(guild.id) or GLOBAL_HUB
 
         if self.user and member.id == self.user.id:
-            if self.hub is not None:
-                await self.hub.handle_bot_voice_update(guild, member.id, before.channel, after.channel)
+            if hub is not None:
+                await hub.handle_bot_voice_update(guild, member.id, before.channel, after.channel)
             if before.channel != after.channel and after.channel is not None:
                 state = self._state(guild.id)
-                if self.hub and self.slot and state.get("current"):
-                    slot_ch_id = self.hub.slots[self.slot]["channel_id"]
+                if hub and self.slot and state.get("current"):
+                    slot_ch_id = hub.slots[self.slot]["channel_id"]
                     if slot_ch_id and after.channel.id != slot_ch_id:
                         return
                 await self._handle_bot_moved(guild.id, after.channel)
@@ -916,9 +940,10 @@ class MusicBot(commands.Bot):
                 if vc.is_playing() or vc.is_paused():
                     vc.stop()
                 await vc.disconnect(force=True)
-            if self.hub is not None and self.slot is not None:
-                self.hub.mark_free(self.slot)
-                await self.hub.refresh_panel()
+            hub = self.hub or ACTIVE_HUBS_BY_GUILD.get(guild_id) or GLOBAL_HUB
+            if hub is not None and self.slot is not None:
+                hub.mark_free(self.slot)
+                await hub.refresh_panel()
         finally:
             state["switching_track"] = False
             state["play_lock"] = asyncio.Lock()
@@ -1040,8 +1065,9 @@ class MusicBot(commands.Bot):
         state["switching_track"] = False
         state["play_lock"] = asyncio.Lock()
         vc = await self.connect_vc(guild, channel)
-        if self.hub is not None and self.slot is not None:
-            self.hub.mark_busy(self.slot, guild.id, channel.id)
+        hub = self.hub or ACTIVE_HUBS_BY_GUILD.get(guild.id) or GLOBAL_HUB
+        if hub is not None and self.slot is not None:
+            hub.mark_busy(self.slot, guild.id, channel.id)
         await self.render_panel(guild.id, voice_channel=channel, force_new=True)
         self._start_panel_ticker(guild.id)
         if not [m for m in channel.members if not m.bot]:
@@ -1442,12 +1468,15 @@ async def run_sudanship_hub():
     intents.voice_states = True
 
     parent_bot = commands.Bot(intents=intents)
+    parent_bot.hub = hub
     panel_channel_id_raw = (os.getenv("HUB_PANEL_CHANNEL_ID") or "").strip()
     panel_channel_id = int(panel_channel_id_raw) if panel_channel_id_raw.isdigit() else None
 
     @parent_bot.event
     async def on_ready():
         parent_bot.add_view(HubSummonView(hub))
+        for g in parent_bot.guilds:
+            ACTIVE_HUBS_BY_GUILD[g.id] = hub
         if panel_channel_id:
             ch = parent_bot.get_channel(panel_channel_id)
             if isinstance(ch, discord.TextChannel):
