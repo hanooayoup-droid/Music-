@@ -644,7 +644,7 @@ def _load_hub_state() -> tuple[int | None, int | None]:
         return None, None
 
 
-def build_queue_embed(items: list[dict], title: str = "قائمة الانتظار") -> discord.Embed:
+def build_queue_embed(items: list[dict], title: str = "sudanship | MusicBot") -> discord.Embed:
     first = items[0] if items else {}
     embed = discord.Embed(title=title, color=0x5C3A28)
     lines = []
@@ -1043,8 +1043,14 @@ class MusicBot(commands.Bot):
 
     async def on_ready(self):
         if not self._views_registered:
-            self.add_view(PlayerView(self, guild_id=0))
-            self.add_view(HubSummonView(self.hub or GLOBAL_HUB))
+            try:
+                self.add_view(PlayerView(self, guild_id=0))
+            except Exception as exc:
+                print(f"[VIEW REG WARN] PlayerView: {exc}", flush=True)
+            try:
+                self.add_view(HubSummonView(self.hub or GLOBAL_HUB))
+            except Exception as exc:
+                print(f"[VIEW REG WARN] HubSummonView: {exc}", flush=True)
             self._views_registered = True
 
         if self.hub is not None and self.slot is not None and self.user is not None:
@@ -1443,11 +1449,11 @@ class MusicBot(commands.Bot):
 
 class SearchModal(discord.ui.Modal):
     def __init__(self, bot, guild_id):
-        super().__init__(title="البحث في SoundCloud")
+        super().__init__(title="sudanship | MusicBot")
         self.bot = bot
         self.guild_id = guild_id
         self.query = discord.ui.InputText(
-            label="أغنية، بودكاست، قرآن، أو رابط Spotify",
+            label="اكتب اسم الأغنية أو المادة أو الرابط",
             placeholder="",
         )
         self.add_item(self.query)
@@ -1463,7 +1469,7 @@ class SearchModal(discord.ui.Modal):
                 voice_channel=voice_ch,
                 requester=interaction.user,
             )
-            embed = build_queue_embed(results[:8], title="نتائج البحث وقائمة الانتظار")
+            embed = build_queue_embed(results[:8], title="sudanship | MusicBot")
             await interaction.followup.send(
                 embed=embed,
                 view=QueueSelectView(self.bot, guild_id, results),
@@ -1500,7 +1506,7 @@ class QueueSelect(discord.ui.Select):
         chosen = state["queue"].pop(idx)
         await interaction.response.defer(ephemeral=True)
         await self.bot.play_item(guild_id, chosen, from_queue_select=True, requester=interaction.user)
-        embed = build_queue_embed([chosen] + state["queue"][:7], title="جاري التشغيل الآن")
+        embed = build_queue_embed([chosen] + state["queue"][:7], title="sudanship | MusicBot")
         await interaction.followup.send(embed=embed, ephemeral=True)
 
 
@@ -1525,6 +1531,12 @@ class AdvancedOptionsSelect(discord.ui.Select):
                 description="فصل البوت من الروم الصوتي وتفريغ الجلسة",
                 value="exit",
                 emoji=resolve_guild_emoji(guild, "exit", "EMOJI_EXIT"),
+            ),
+            discord.SelectOption(
+                label="قائمة الانتظار",
+                description="عرض الطابور الحالي مع الصورة والاسم",
+                value="queue",
+                emoji=resolve_guild_emoji(guild, "queue", "EMOJI_QUEUE"),
             ),
             discord.SelectOption(
                 label="تقديم الأغنية (+10 ثوانٍ)",
@@ -1562,14 +1574,9 @@ class AdvancedOptionsSelect(discord.ui.Select):
                 value="autoplay",
                 emoji=resolve_guild_emoji(guild, "autoplay", "EMOJI_AUTOPLAY"),
             ),
-            discord.SelectOption(
-                label="إيقاف التشغيل الحالي",
-                description="إيقاف الصوت الحالي بدون إخراج البوت",
-                value="stop",
-                emoji=resolve_guild_emoji(guild, "stop", "EMOJI_STOP"),
-            ),
         ]
         super().__init__(
+            custom_id="player:advanced_options",
             placeholder="خيارات التحكم المتقدمة",
             min_values=1,
             max_values=1,
@@ -1587,6 +1594,12 @@ class AdvancedOptionsSelect(discord.ui.Select):
             await interaction.response.defer(ephemeral=True)
             asyncio.create_task(self.bot.leave_guild(gid))
             await interaction.followup.send("تم فصل البوت من الروم.", ephemeral=True)
+            return
+        if choice == "queue":
+            items = s.get("queue") or []
+            embed = build_queue_embed(items, title="sudanship | MusicBot")
+            view = QueueSelectView(self.bot, gid, items) if items else None
+            await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
             return
         if choice == "loop":
             s["loop"] = not s.get("loop", False)
@@ -1612,15 +1625,6 @@ class AdvancedOptionsSelect(discord.ui.Select):
                 vc.source.volume = s["volume"]
             await interaction.response.send_message(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
             return
-        if choice == "stop":
-            await interaction.response.defer(ephemeral=True)
-            if vc and (vc.is_playing() or vc.is_paused()):
-                s["switching_track"] = True
-                vc.stop()
-                s["switching_track"] = False
-            s["current"] = None
-            await interaction.followup.send("تم إيقاف التشغيل.", ephemeral=True)
-            return
         if choice in ("seek_fwd", "seek_rew"):
             await interaction.response.defer(ephemeral=True)
             cur = s.get("current")
@@ -1642,13 +1646,13 @@ class PlayerView(discord.ui.View):
         self.bot = bot
         self.guild_id = guild_id
 
-        self.btn_play = discord.ui.Button(
+        self.btn_search = discord.ui.Button(
             emoji=resolve_guild_emoji(guild, "play", "EMOJI_PLAY"),
             style=discord.ButtonStyle.secondary,
             row=0,
-            custom_id="player:play_search",
+            custom_id="player:search",
         )
-        self.btn_play.callback = self._on_play_search
+        self.btn_search.callback = self._on_search
 
         self.btn_pause = discord.ui.Button(
             emoji=resolve_guild_emoji(guild, "pause", "EMOJI_PAUSE"),
@@ -1666,6 +1670,14 @@ class PlayerView(discord.ui.View):
         )
         self.btn_next.callback = self._on_next
 
+        self.btn_stop = discord.ui.Button(
+            emoji=resolve_guild_emoji(guild, "stop", "EMOJI_STOP"),
+            style=discord.ButtonStyle.danger,
+            row=0,
+            custom_id="player:stop",
+        )
+        self.btn_stop.callback = self._on_stop
+
         self.btn_prev = discord.ui.Button(
             emoji=resolve_guild_emoji(guild, "prev", "EMOJI_PREV"),
             style=discord.ButtonStyle.secondary,
@@ -1674,15 +1686,7 @@ class PlayerView(discord.ui.View):
         )
         self.btn_prev.callback = self._on_prev
 
-        self.btn_queue = discord.ui.Button(
-            emoji=resolve_guild_emoji(guild, "queue", "EMOJI_QUEUE"),
-            style=discord.ButtonStyle.secondary,
-            row=0,
-            custom_id="player:queue",
-        )
-        self.btn_queue.callback = self._on_queue
-
-        for b in (self.btn_play, self.btn_pause, self.btn_next, self.btn_prev, self.btn_queue):
+        for b in (self.btn_search, self.btn_pause, self.btn_next, self.btn_stop, self.btn_prev):
             self.add_item(b)
 
         self.add_item(AdvancedOptionsSelect(bot, guild_id, guild=guild))
@@ -1690,17 +1694,8 @@ class PlayerView(discord.ui.View):
     def _gid(self, interaction: discord.Interaction) -> int:
         return interaction.guild.id if interaction.guild else self.guild_id
 
-    async def _on_play_search(self, interaction: discord.Interaction):
+    async def _on_search(self, interaction: discord.Interaction):
         gid = self._gid(interaction)
-        vc = interaction.guild.voice_client if interaction.guild else None
-        s = self.bot._state(gid)
-        if vc and vc.is_paused():
-            await interaction.response.defer(ephemeral=True)
-            vc.resume()
-            s["paused"] = False
-            s["started_at"] = time.monotonic() - float(s.get("paused_elapsed") or 0)
-            await interaction.followup.send("تم الاستئناف.", ephemeral=True)
-            return
         await interaction.response.send_modal(SearchModal(self.bot, gid))
 
     async def _on_pause(self, interaction: discord.Interaction):
@@ -1714,6 +1709,11 @@ class PlayerView(discord.ui.View):
             if s.get("started_at"):
                 s["paused_elapsed"] = int(time.monotonic() - s["started_at"])
             await interaction.followup.send("تم الإيقاف المؤقت.", ephemeral=True)
+        elif vc and vc.is_paused():
+            vc.resume()
+            s["paused"] = False
+            s["started_at"] = time.monotonic() - float(s.get("paused_elapsed") or 0)
+            await interaction.followup.send("تم الاستئناف.", ephemeral=True)
         else:
             await interaction.followup.send("ما في تشغيل حالي.", ephemeral=True)
 
@@ -1725,6 +1725,18 @@ class PlayerView(discord.ui.View):
             await interaction.followup.send("تم التحويل للأغنية التالية.", ephemeral=True)
         else:
             await interaction.followup.send("ما في تشغيل حالي.", ephemeral=True)
+
+    async def _on_stop(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        gid = self._gid(interaction)
+        s = self.bot._state(gid)
+        vc = interaction.guild.voice_client if interaction.guild else None
+        if vc and (vc.is_playing() or vc.is_paused()):
+            s["switching_track"] = True
+            vc.stop()
+            s["switching_track"] = False
+        s["current"] = None
+        await interaction.followup.send("تم إيقاف التشغيل.", ephemeral=True)
 
     async def _on_prev(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -1739,14 +1751,6 @@ class PlayerView(discord.ui.View):
             s["queue"].insert(0, s["current"])
         await self.bot.play_item(gid, prev_item, from_history=True, requester=interaction.user)
         await interaction.followup.send(f"تم إرجاع: {prev_item['title']}", ephemeral=True)
-
-    async def _on_queue(self, interaction: discord.Interaction):
-        gid = self._gid(interaction)
-        s = self.bot._state(gid)
-        items = s.get("queue") or []
-        embed = build_queue_embed(items, title="قائمة الانتظار")
-        view = QueueSelectView(self.bot, gid, items) if items else None
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
 async def _start_bot_with_retry(bot: commands.Bot, token: str, label: str, delay: float = 0.0):
@@ -1806,7 +1810,10 @@ async def run_sudanship_hub():
 
     @parent_bot.event
     async def on_ready():
-        parent_bot.add_view(HubSummonView(hub))
+        try:
+            parent_bot.add_view(HubSummonView(hub))
+        except Exception as exc:
+            print(f"[VIEW REG WARN] HubSummonView: {exc}", flush=True)
         for g in parent_bot.guilds:
             ACTIVE_HUBS_BY_GUILD[g.id] = hub
         saved_ch_id, saved_msg_id = _load_hub_state()
