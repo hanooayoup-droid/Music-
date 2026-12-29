@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import random
 import re
 import subprocess
 import time
@@ -129,8 +130,60 @@ GLOBAL_HUB = None
 ACTIVE_HUBS_BY_GUILD: dict[int, "MusicHubManager"] = {}
 
 
+def parse_partial_emoji(raw: str | None) -> discord.PartialEmoji | None:
+    if not raw:
+        return None
+    text = raw.strip()
+    m = re.match(r"^<(a?):([A-Za-z0-9_]+):(\d+)>$", text)
+    if m:
+        return discord.PartialEmoji(
+            animated=bool(m.group(1)),
+            name=m.group(2),
+            id=int(m.group(3)),
+        )
+    return None
+
+
+EMOJI_NAMES = {
+    "bot": os.getenv("EMOJI_NAME_BOT", "BOT"),
+    "exit": os.getenv("EMOJI_NAME_EXIT", "exit"),
+    "seek_fwd": os.getenv("EMOJI_NAME_SEEK_FWD", "10_"),
+    "seek_rew": os.getenv("EMOJI_NAME_SEEK_REW", "11_"),
+    "loop": os.getenv("EMOJI_NAME_LOOP_NAME", "loop"),
+    "autoplay": os.getenv("EMOJI_NAME_AUTOPLAY", "smartautoplay"),
+    "vol_up": os.getenv("EMOJI_NAME_VOL_UP", "10raf"),
+    "vol_down": os.getenv("EMOJI_NAME_VOL_DOWN", "10_low"),
+    "queue": os.getenv("EMOJI_NAME_QUEUE", "12_"),
+    "prev": os.getenv("EMOJI_NAME_PREV", "4_"),
+    "next": os.getenv("EMOJI_NAME_NEXT", "5_"),
+    "stop": os.getenv("EMOJI_NAME_STOP", "2_"),
+    "pause": os.getenv("EMOJI_NAME_PAUSE", "3_"),
+    "play": os.getenv("EMOJI_NAME_PLAY", "1_"),
+}
+
+
+def resolve_guild_emoji(guild: discord.Guild | None, key: str, env_key: str | None = None):
+    if env_key:
+        parsed = parse_partial_emoji(os.getenv(env_key))
+        if parsed:
+            return parsed
+    target_name = EMOJI_NAMES.get(key)
+    if guild and target_name:
+        for em in guild.emojis:
+            if em.name == target_name:
+                return em
+    for hub in ACTIVE_HUBS_BY_GUILD.values():
+        parent = getattr(hub, "parent_bot", None)
+        if parent and target_name:
+            for g in parent.guilds:
+                for em in g.emojis:
+                    if em.name == target_name:
+                        return em
+    return None
+
+
 async def _replace_message_with_file(
-    channel: discord.TextChannel,
+    channel: discord.abc.Messageable,
     old_msg: discord.Message | None,
     file: discord.File | None,
     view: discord.ui.View,
@@ -156,35 +209,6 @@ def load_child_tokens_from_env(max_slots: int = HUB_BOT_COUNT) -> list[tuple[int
         if val:
             tokens.append((slot, val))
     return tokens
-
-
-def parse_partial_emoji(raw: str | None) -> discord.PartialEmoji | None:
-    if not raw:
-        return None
-    text = raw.strip()
-    m = re.match(r"^<(a?):([A-Za-z0-9_]+):(\d+)>$", text)
-    if m:
-        return discord.PartialEmoji(
-            animated=bool(m.group(1)),
-            name=m.group(2),
-            id=int(m.group(3)),
-        )
-    return None
-
-
-EMOJI_MAP = {
-    "search": parse_partial_emoji(os.getenv("EMOJI_SEARCH")),
-    "skip": parse_partial_emoji(os.getenv("EMOJI_SKIP")),
-    "pause": parse_partial_emoji(os.getenv("EMOJI_PAUSE")),
-    "resume": parse_partial_emoji(os.getenv("EMOJI_RESUME")),
-    "vol_down": parse_partial_emoji(os.getenv("EMOJI_VOL_DOWN")),
-    "vol_up": parse_partial_emoji(os.getenv("EMOJI_VOL_UP")),
-    "loop": parse_partial_emoji(os.getenv("EMOJI_LOOP")),
-    "queue": parse_partial_emoji(os.getenv("EMOJI_QUEUE")),
-    "leave": parse_partial_emoji(os.getenv("EMOJI_LEAVE")),
-    "refresh": parse_partial_emoji(os.getenv("EMOJI_REFRESH")),
-    "summon": parse_partial_emoji(os.getenv("EMOJI_SUMMON")),
-}
 
 
 def load_opus():
@@ -572,12 +596,14 @@ def build_player_card_bytes(state: dict) -> bytes | None:
 def new_state():
     return {
         "queue": [],
+        "history": [],
         "current": None,
         "current_thumb_bytes": None,
         "requester_name": None,
         "requester_avatar_bytes": None,
         "volume": 0.5,
         "loop": False,
+        "autoplay": False,
         "paused": False,
         "started_at": None,
         "paused_elapsed": 0,
@@ -591,7 +617,6 @@ def new_state():
         "play_lock": None,
         "play_generation": 0,
         "skip_streak": 0,
-        "last_pcm_tick": 0.0,
     }
 
 
@@ -619,6 +644,20 @@ def _load_hub_state() -> tuple[int | None, int | None]:
         return None, None
 
 
+def build_queue_embed(items: list[dict], title: str = "قائمة الانتظار") -> discord.Embed:
+    first = items[0] if items else {}
+    embed = discord.Embed(title=title, color=0x5C3A28)
+    lines = []
+    for i, it in enumerate(items[:10]):
+        dur = fmt_time(it.get("duration")) if it.get("duration") else "LIVE"
+        lines.append(f"**{i + 1}.** {it['title']} — *{it.get('uploader', 'غير معروف')}* (`{dur}`)")
+    embed.description = "\n".join(lines) if lines else "القائمة فارغة."
+    thumb = first.get("thumbnail")
+    if thumb:
+        embed.set_thumbnail(url=thumb)
+    return embed
+
+
 class MusicHubManager:
     def __init__(
         self,
@@ -630,6 +669,7 @@ class MusicHubManager:
         self.base_banner_path = base_banner_path
         self.avatars_dir = avatars_dir
         self.bot_count = bot_count
+        self.parent_bot: commands.Bot | None = None
         self.slots: dict[int, dict] = {
             i: {
                 "busy": False,
@@ -656,7 +696,7 @@ class MusicHubManager:
         self,
         slot: int,
         bot_user_id: int,
-        summon_fn: Callable[[discord.Guild, discord.VoiceChannel, discord.TextChannel | None], Awaitable[None]],
+        summon_fn: Callable[[discord.Guild, discord.VoiceChannel, discord.abc.Messageable | None], Awaitable[None]],
         return_fn: Callable[[discord.Guild, discord.VoiceChannel], Awaitable[None]],
         leave_fn: Callable[[discord.Guild], Awaitable[None]],
         avatar_url: str | None = None,
@@ -852,7 +892,7 @@ class MusicHubManager:
                     target,
                     msg,
                     file,
-                    HubSummonView(self),
+                    HubSummonView(self, guild=target.guild),
                 )
                 if self.panel_message is not None:
                     _save_hub_state(target.id, self.panel_message.id)
@@ -871,7 +911,7 @@ class MusicHubManager:
                     channel,
                     old_msg,
                     file,
-                    HubSummonView(self),
+                    HubSummonView(self, guild=channel.guild),
                 )
                 if self.panel_message is not None:
                     _save_hub_state(channel.id, self.panel_message.id)
@@ -903,11 +943,9 @@ class MusicHubManager:
             return
 
         st = self.slots[slot]
-        text_channel = interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None
-
         self.mark_busy(slot, interaction.guild.id, voice_channel.id)
         try:
-            await st["summon_fn"](interaction.guild, voice_channel, text_channel)
+            await st["summon_fn"](interaction.guild, voice_channel, voice_channel)
             self.schedule_edit()
             await interaction.followup.send(f"تم استدعاء البوت رقم {slot}.", ephemeral=True)
         except Exception as exc:
@@ -952,17 +990,19 @@ class MusicHubManager:
 
 
 class HubSummonView(discord.ui.View):
-    def __init__(self, hub: MusicHubManager | None = None):
+    def __init__(self, hub: MusicHubManager | None = None, guild: discord.Guild | None = None):
         super().__init__(timeout=None)
         self.hub = hub
 
-    @discord.ui.button(
-        label="استدعاء بوت",
-        emoji=EMOJI_MAP["summon"],
-        style=discord.ButtonStyle.secondary,
-        custom_id="sudanship:hub_summon",
-    )
-    async def summon(self, button: discord.ui.Button, interaction: discord.Interaction):
+        self.btn_summon = discord.ui.Button(
+            emoji=resolve_guild_emoji(guild, "bot", "EMOJI_BOT"),
+            style=discord.ButtonStyle.secondary,
+            custom_id="sudanship:hub_summon",
+        )
+        self.btn_summon.callback = self._on_summon
+        self.add_item(self.btn_summon)
+
+    async def _on_summon(self, interaction: discord.Interaction):
         guild_id = interaction.guild.id if interaction.guild else None
         hub = (
             self.hub
@@ -1115,6 +1155,7 @@ class MusicBot(commands.Bot):
                     task.cancel()
                 state[key] = None
             state["queue"].clear()
+            state["history"].clear()
             state["current"] = None
             state["current_thumb_bytes"] = None
             state["started_at"] = None
@@ -1135,7 +1176,10 @@ class MusicBot(commands.Bot):
                 vc = guild.voice_client
                 if vc.is_playing() or vc.is_paused():
                     vc.stop()
-                await vc.disconnect(force=True)
+                try:
+                    await vc.disconnect(force=True)
+                except Exception:
+                    pass
             hub = self.hub or ACTIVE_HUBS_BY_GUILD.get(guild_id) or GLOBAL_HUB
             if hub is not None and self.slot is not None:
                 hub.mark_free(self.slot)
@@ -1200,7 +1244,7 @@ class MusicBot(commands.Bot):
             state["panel_voice_channel_id"] = voice_channel.id
 
         target_ch = voice_channel or self._get_voice_chat_channel(guild, state)
-        if not isinstance(target_ch, discord.TextChannel):
+        if target_ch is None:
             return
 
         async with state["panel_lock"]:
@@ -1213,7 +1257,7 @@ class MusicBot(commands.Bot):
                     target_ch,
                     old_msg,
                     file,
-                    PlayerView(self, guild_id),
+                    PlayerView(self, guild_id, guild=guild),
                 )
                 state["panel_message"] = msg
                 return msg
@@ -1230,8 +1274,7 @@ class MusicBot(commands.Bot):
         hub = self.hub or ACTIVE_HUBS_BY_GUILD.get(guild.id) or GLOBAL_HUB
         if hub is not None and self.slot is not None:
             hub.mark_busy(self.slot, guild.id, channel.id)
-        if isinstance(text_channel, discord.TextChannel):
-            await self.render_panel(guild.id, voice_channel=text_channel, replace_old=True)
+        await self.render_panel(guild.id, voice_channel=channel, replace_old=True)
         self._start_panel_ticker(guild.id)
         state["idle_task"] = asyncio.create_task(self._check_empty_after_delay(guild.id, channel.id))
         return vc
@@ -1241,7 +1284,9 @@ class MusicBot(commands.Bot):
         guild_id: int,
         item: dict,
         from_queue_select: bool = False,
+        from_history: bool = False,
         requester: discord.Member | discord.User | None = None,
+        seek_sec: int = 0,
     ):
         state = self._state(guild_id)
         guild = self.get_guild(guild_id)
@@ -1268,6 +1313,12 @@ class MusicBot(commands.Bot):
                 if vc and (vc.is_playing() or vc.is_paused()):
                     vc.stop()
 
+                prev_item = state.get("current")
+                if prev_item and not from_history and seek_sec == 0 and prev_item.get("url") != item.get("url"):
+                    state["history"].append(prev_item)
+                    if len(state["history"]) > 30:
+                        state["history"].pop(0)
+
                 if requester is not None:
                     state["requester_name"] = requester.display_name
                     av_url = requester.display_avatar.with_format("png").with_size(128).url
@@ -1275,20 +1326,23 @@ class MusicBot(commands.Bot):
 
                 state["current"] = item
                 state["current_thumb_bytes"] = await asyncio.to_thread(_download_bytes, item.get("thumbnail"))
-                state["started_at"] = time.monotonic()
-                state["paused_elapsed"] = 0
+                state["started_at"] = time.monotonic() - float(max(0, seek_sec))
+                state["paused_elapsed"] = max(0, int(seek_sec))
                 state["paused"] = False
-                state["last_pcm_tick"] = time.monotonic()
 
                 async with SEARCH_SEMAPHORE:
                     stream = await asyncio.to_thread(resolve_stream, item["url"])
                 if gen != state["play_generation"]:
                     return
 
+                before_opts = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2"
+                if seek_sec > 0:
+                    before_opts = f"-ss {int(seek_sec)} {before_opts}"
+
                 source = discord.PCMVolumeTransformer(
                     discord.FFmpegPCMAudio(
                         stream,
-                        before_options="-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2",
+                        before_options=before_opts,
                         options="-vn -loglevel error",
                     ),
                     volume=state["volume"],
@@ -1300,7 +1354,10 @@ class MusicBot(commands.Bot):
                     st = self._state(guild_id)
                     if st.get("switching_track") or st.get("play_generation") != gen:
                         return
-                    asyncio.run_coroutine_threadsafe(self.on_track_finished(guild_id, gen), self.loop)
+                    try:
+                        asyncio.run_coroutine_threadsafe(self.on_track_finished(guild_id, gen), self.loop)
+                    except Exception:
+                        pass
 
                 vc = guild.voice_client
                 if not vc or not vc.is_connected():
@@ -1309,10 +1366,7 @@ class MusicBot(commands.Bot):
                 state["skip_streak"] = 0
                 self._start_panel_ticker(guild_id)
                 print(f"[PLAYING] {item['title']}", flush=True)
-                panel_msg = state.get("panel_message")
-                panel_ch = panel_msg.channel if panel_msg else None
-                if isinstance(panel_ch, discord.TextChannel):
-                    asyncio.create_task(self.render_panel(guild_id, voice_channel=panel_ch, replace_old=True))
+                asyncio.create_task(self.render_panel(guild_id, voice_channel=vc.channel, replace_old=True))
             except Exception as exc:
                 err_msg = str(exc)
                 if "DRM protected" in err_msg:
@@ -1338,19 +1392,31 @@ class MusicBot(commands.Bot):
             await self.play_item(guild_id, state["current"])
             return
         if state["queue"]:
-            next_item = state["queue"].pop(0)
+            if state.get("autoplay") and len(state["queue"]) > 1:
+                idx = random.randrange(len(state["queue"]))
+                next_item = state["queue"].pop(idx)
+            else:
+                next_item = state["queue"].pop(0)
             await self.play_item(guild_id, next_item)
             return
+        if state.get("autoplay") and state.get("current"):
+            q = f"{state['current'].get('uploader', '')} {state['current'].get('title', '')}".strip()
+            if q:
+                try:
+                    async with SEARCH_SEMAPHORE:
+                        extra = await asyncio.to_thread(soundcloud_search, q)
+                    if extra:
+                        await self.play_item(guild_id, random.choice(extra[:8]))
+                        return
+                except Exception:
+                    pass
         state["current"] = None
         state["current_thumb_bytes"] = None
         state["started_at"] = None
         state["paused_elapsed"] = 0
         state["paused"] = False
         state["skip_streak"] = 0
-        panel_msg = state.get("panel_message")
-        panel_ch = panel_msg.channel if panel_msg else None
-        if isinstance(panel_ch, discord.TextChannel):
-            await self.render_panel(guild_id, voice_channel=panel_ch, replace_old=True)
+        await self.render_panel(guild_id, voice_channel=guild.voice_client.channel, replace_old=True)
 
     async def replace_search_queue(self, guild_id, query, voice_channel=None, requester=None):
         async with SEARCH_SEMAPHORE:
@@ -1397,11 +1463,12 @@ class SearchModal(discord.ui.Modal):
                 voice_channel=voice_ch,
                 requester=interaction.user,
             )
-            text = "\n".join(
-                f"{i + 1}. {x['title']} — {x['uploader']}"
-                for i, x in enumerate(results[:8])
+            embed = build_queue_embed(results[:8], title="نتائج البحث وقائمة الانتظار")
+            await interaction.followup.send(
+                embed=embed,
+                view=QueueSelectView(self.bot, guild_id, results),
+                ephemeral=True,
             )
-            await interaction.followup.send("تم تحديث القائمة:\n" + text, ephemeral=True)
         except Exception as exc:
             await interaction.followup.send(f"تعذر البحث: `{exc}`", ephemeral=True)
 
@@ -1433,7 +1500,8 @@ class QueueSelect(discord.ui.Select):
         chosen = state["queue"].pop(idx)
         await interaction.response.defer(ephemeral=True)
         await self.bot.play_item(guild_id, chosen, from_queue_select=True, requester=interaction.user)
-        await interaction.followup.send(f"جاري تشغيل: {chosen['title']}", ephemeral=True)
+        embed = build_queue_embed([chosen] + state["queue"][:7], title="جاري التشغيل الآن")
+        await interaction.followup.send(embed=embed, ephemeral=True)
 
 
 class QueueSelectView(discord.ui.View):
@@ -1442,49 +1510,200 @@ class QueueSelectView(discord.ui.View):
         self.add_item(QueueSelect(bot, guild_id, items))
 
 
+class AdvancedOptionsSelect(discord.ui.Select):
+    def __init__(self, bot, guild_id, guild: discord.Guild | None = None):
+        self.bot = bot
+        self.guild_id = guild_id
+        state = bot._state(guild_id) if guild_id else {}
+        vol_pct = int(round(state.get("volume", 0.5) * 100))
+        loop_lbl = "مفعل" if state.get("loop") else "لا"
+        auto_lbl = "مفعل" if state.get("autoplay") else "معطّل"
+
+        options = [
+            discord.SelectOption(
+                label="خروج (Disconnect)",
+                description="فصل البوت من الروم الصوتي وتفريغ الجلسة",
+                value="exit",
+                emoji=resolve_guild_emoji(guild, "exit", "EMOJI_EXIT"),
+            ),
+            discord.SelectOption(
+                label="تقديم الأغنية (+10 ثوانٍ)",
+                description="القفز 10 ثوانٍ للأمام في الأغنية الحالية",
+                value="seek_fwd",
+                emoji=resolve_guild_emoji(guild, "seek_fwd", "EMOJI_SEEK_FWD"),
+            ),
+            discord.SelectOption(
+                label="إرجاع الأغنية (-10 ثوانٍ)",
+                description="العودة 10 ثوانٍ للخلف في الأغنية الحالية",
+                value="seek_rew",
+                emoji=resolve_guild_emoji(guild, "seek_rew", "EMOJI_SEEK_REW"),
+            ),
+            discord.SelectOption(
+                label=f"وضع التكرار (Loop) — الحالي: {loop_lbl}",
+                description="التبديل بين إيقاف / تكرار الأغنية",
+                value="loop",
+                emoji=resolve_guild_emoji(guild, "loop", "EMOJI_LOOP"),
+            ),
+            discord.SelectOption(
+                label=f"رفع الصوت (+10%) — الحالي: {vol_pct}%",
+                description="زيادة مستوى الصوت بمقدار 10%",
+                value="vol_up",
+                emoji=resolve_guild_emoji(guild, "vol_up", "EMOJI_VOL_UP"),
+            ),
+            discord.SelectOption(
+                label=f"خفض الصوت (-10%) — الحالي: {vol_pct}%",
+                description="تقليل مستوى الصوت بمقدار 10%",
+                value="vol_down",
+                emoji=resolve_guild_emoji(guild, "vol_down", "EMOJI_VOL_DOWN"),
+            ),
+            discord.SelectOption(
+                label=f"عشوائي / نفس الجو — الحالي: {auto_lbl}",
+                description="تشغيل عشوائي ومشابه عند انتهاء الطابور",
+                value="autoplay",
+                emoji=resolve_guild_emoji(guild, "autoplay", "EMOJI_AUTOPLAY"),
+            ),
+            discord.SelectOption(
+                label="إيقاف التشغيل الحالي",
+                description="إيقاف الصوت الحالي بدون إخراج البوت",
+                value="stop",
+                emoji=resolve_guild_emoji(guild, "stop", "EMOJI_STOP"),
+            ),
+        ]
+        super().__init__(
+            placeholder="خيارات التحكم المتقدمة",
+            min_values=1,
+            max_values=1,
+            options=options,
+            row=1,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        gid = interaction.guild.id if interaction.guild else self.guild_id
+        s = self.bot._state(gid)
+        choice = self.values[0]
+        vc = interaction.guild.voice_client if interaction.guild else None
+
+        if choice == "exit":
+            await interaction.response.defer(ephemeral=True)
+            asyncio.create_task(self.bot.leave_guild(gid))
+            await interaction.followup.send("تم فصل البوت من الروم.", ephemeral=True)
+            return
+        if choice == "loop":
+            s["loop"] = not s.get("loop", False)
+            await interaction.response.send_message(
+                f"التكرار {'مفعل' if s['loop'] else 'متوقف'}.", ephemeral=True
+            )
+            return
+        if choice == "autoplay":
+            s["autoplay"] = not s.get("autoplay", False)
+            await interaction.response.send_message(
+                f"العشوائي {'مفعل' if s['autoplay'] else 'معطّل'}.", ephemeral=True
+            )
+            return
+        if choice == "vol_up":
+            s["volume"] = min(1.0, round(s.get("volume", 0.5) + 0.1, 2))
+            if vc and vc.source and hasattr(vc.source, "volume"):
+                vc.source.volume = s["volume"]
+            await interaction.response.send_message(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
+            return
+        if choice == "vol_down":
+            s["volume"] = max(0.0, round(s.get("volume", 0.5) - 0.1, 2))
+            if vc and vc.source and hasattr(vc.source, "volume"):
+                vc.source.volume = s["volume"]
+            await interaction.response.send_message(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
+            return
+        if choice == "stop":
+            await interaction.response.defer(ephemeral=True)
+            if vc and (vc.is_playing() or vc.is_paused()):
+                s["switching_track"] = True
+                vc.stop()
+                s["switching_track"] = False
+            s["current"] = None
+            await interaction.followup.send("تم إيقاف التشغيل.", ephemeral=True)
+            return
+        if choice in ("seek_fwd", "seek_rew"):
+            await interaction.response.defer(ephemeral=True)
+            cur = s.get("current")
+            if not cur or not vc or not vc.is_connected():
+                await interaction.followup.send("ما في تشغيل حالي.", ephemeral=True)
+                return
+            delta = 10 if choice == "seek_fwd" else -10
+            elapsed = int(s.get("paused_elapsed") or 0) if s.get("paused") else (
+                max(0, int(time.monotonic() - s["started_at"])) if s.get("started_at") else 0
+            )
+            target_sec = max(0, elapsed + delta)
+            await self.bot.play_item(gid, cur, seek_sec=target_sec)
+            await interaction.followup.send(f"تم الانتقال إلى {fmt_time(target_sec)}.", ephemeral=True)
+
+
 class PlayerView(discord.ui.View):
-    def __init__(self, bot, guild_id):
+    def __init__(self, bot, guild_id, guild: discord.Guild | None = None):
         super().__init__(timeout=None)
         self.bot = bot
         self.guild_id = guild_id
 
+        self.btn_play = discord.ui.Button(
+            emoji=resolve_guild_emoji(guild, "play", "EMOJI_PLAY"),
+            style=discord.ButtonStyle.secondary,
+            row=0,
+            custom_id="player:play_search",
+        )
+        self.btn_play.callback = self._on_play_search
+
+        self.btn_pause = discord.ui.Button(
+            emoji=resolve_guild_emoji(guild, "pause", "EMOJI_PAUSE"),
+            style=discord.ButtonStyle.secondary,
+            row=0,
+            custom_id="player:pause",
+        )
+        self.btn_pause.callback = self._on_pause
+
+        self.btn_next = discord.ui.Button(
+            emoji=resolve_guild_emoji(guild, "next", "EMOJI_NEXT"),
+            style=discord.ButtonStyle.secondary,
+            row=0,
+            custom_id="player:next",
+        )
+        self.btn_next.callback = self._on_next
+
+        self.btn_prev = discord.ui.Button(
+            emoji=resolve_guild_emoji(guild, "prev", "EMOJI_PREV"),
+            style=discord.ButtonStyle.secondary,
+            row=0,
+            custom_id="player:prev",
+        )
+        self.btn_prev.callback = self._on_prev
+
+        self.btn_queue = discord.ui.Button(
+            emoji=resolve_guild_emoji(guild, "queue", "EMOJI_QUEUE"),
+            style=discord.ButtonStyle.secondary,
+            row=0,
+            custom_id="player:queue",
+        )
+        self.btn_queue.callback = self._on_queue
+
+        for b in (self.btn_play, self.btn_pause, self.btn_next, self.btn_prev, self.btn_queue):
+            self.add_item(b)
+
+        self.add_item(AdvancedOptionsSelect(bot, guild_id, guild=guild))
+
     def _gid(self, interaction: discord.Interaction) -> int:
         return interaction.guild.id if interaction.guild else self.guild_id
 
-    @discord.ui.button(
-        label="بحث",
-        emoji=EMOJI_MAP["search"],
-        style=discord.ButtonStyle.secondary,
-        row=0,
-        custom_id="player:search",
-    )
-    async def search(self, button, interaction):
-        await interaction.response.send_modal(SearchModal(self.bot, self._gid(interaction)))
-
-    @discord.ui.button(
-        label="تخطي",
-        emoji=EMOJI_MAP["skip"],
-        style=discord.ButtonStyle.secondary,
-        row=0,
-        custom_id="player:skip",
-    )
-    async def skip(self, button, interaction):
-        await interaction.response.defer(ephemeral=True)
+    async def _on_play_search(self, interaction: discord.Interaction):
+        gid = self._gid(interaction)
         vc = interaction.guild.voice_client if interaction.guild else None
-        if vc and (vc.is_playing() or vc.is_paused()):
-            vc.stop()
-            await interaction.followup.send("تم التخطي.", ephemeral=True)
-        else:
-            await interaction.followup.send("ما في تشغيل حالي.", ephemeral=True)
+        s = self.bot._state(gid)
+        if vc and vc.is_paused():
+            await interaction.response.defer(ephemeral=True)
+            vc.resume()
+            s["paused"] = False
+            s["started_at"] = time.monotonic() - float(s.get("paused_elapsed") or 0)
+            await interaction.followup.send("تم الاستئناف.", ephemeral=True)
+            return
+        await interaction.response.send_modal(SearchModal(self.bot, gid))
 
-    @discord.ui.button(
-        label="إيقاف مؤقت",
-        emoji=EMOJI_MAP["pause"],
-        style=discord.ButtonStyle.secondary,
-        row=0,
-        custom_id="player:pause",
-    )
-    async def pause(self, button, interaction):
+    async def _on_pause(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         gid = self._gid(interaction)
         s = self.bot._state(gid)
@@ -1494,125 +1713,40 @@ class PlayerView(discord.ui.View):
             s["paused"] = True
             if s.get("started_at"):
                 s["paused_elapsed"] = int(time.monotonic() - s["started_at"])
-            msg = "تم الإيقاف المؤقت."
+            await interaction.followup.send("تم الإيقاف المؤقت.", ephemeral=True)
         else:
-            msg = "ما في تشغيل حالي."
-        await interaction.followup.send(msg, ephemeral=True)
+            await interaction.followup.send("ما في تشغيل حالي.", ephemeral=True)
 
-    @discord.ui.button(
-        label="استئناف",
-        emoji=EMOJI_MAP["resume"],
-        style=discord.ButtonStyle.secondary,
-        row=0,
-        custom_id="player:resume",
-    )
-    async def resume(self, button, interaction):
+    async def _on_next(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
-        gid = self._gid(interaction)
-        s = self.bot._state(gid)
         vc = interaction.guild.voice_client if interaction.guild else None
-        if vc and vc.is_paused():
-            vc.resume()
-            s["paused"] = False
-            s["started_at"] = time.monotonic() - float(s.get("paused_elapsed") or 0)
-            msg = "تم الاستئناف."
+        if vc and (vc.is_playing() or vc.is_paused()):
+            vc.stop()
+            await interaction.followup.send("تم التحويل للأغنية التالية.", ephemeral=True)
         else:
-            msg = "التشغيل غير متوقف مؤقتاً."
-        await interaction.followup.send(msg, ephemeral=True)
+            await interaction.followup.send("ما في تشغيل حالي.", ephemeral=True)
 
-    @discord.ui.button(
-        label="خفض الصوت",
-        emoji=EMOJI_MAP["vol_down"],
-        style=discord.ButtonStyle.secondary,
-        row=1,
-        custom_id="player:vol_down",
-    )
-    async def down(self, button, interaction):
+    async def _on_prev(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
         gid = self._gid(interaction)
         s = self.bot._state(gid)
-        s["volume"] = max(0.0, s["volume"] - 0.1)
-        vc = interaction.guild.voice_client if interaction.guild else None
-        if vc and vc.source and hasattr(vc.source, "volume"):
-            vc.source.volume = s["volume"]
-        await interaction.followup.send(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
+        history = s.get("history") or []
+        if not history:
+            await interaction.followup.send("لا توجد أغنية سابقة.", ephemeral=True)
+            return
+        prev_item = history.pop()
+        if s.get("current"):
+            s["queue"].insert(0, s["current"])
+        await self.bot.play_item(gid, prev_item, from_history=True, requester=interaction.user)
+        await interaction.followup.send(f"تم إرجاع: {prev_item['title']}", ephemeral=True)
 
-    @discord.ui.button(
-        label="رفع الصوت",
-        emoji=EMOJI_MAP["vol_up"],
-        style=discord.ButtonStyle.secondary,
-        row=1,
-        custom_id="player:vol_up",
-    )
-    async def up(self, button, interaction):
-        await interaction.response.defer(ephemeral=True)
-        gid = self._gid(interaction)
-        s = self.bot._state(gid)
-        s["volume"] = min(1.0, s["volume"] + 0.1)
-        vc = interaction.guild.voice_client if interaction.guild else None
-        if vc and vc.source and hasattr(vc.source, "volume"):
-            vc.source.volume = s["volume"]
-        await interaction.followup.send(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
-
-    @discord.ui.button(
-        label="تكرار",
-        emoji=EMOJI_MAP["loop"],
-        style=discord.ButtonStyle.secondary,
-        row=1,
-        custom_id="player:loop",
-    )
-    async def repeat(self, button, interaction):
-        await interaction.response.defer(ephemeral=True)
-        gid = self._gid(interaction)
-        s = self.bot._state(gid)
-        s["loop"] = not s["loop"]
-        await interaction.followup.send(f"التكرار {'مفعل' if s['loop'] else 'متوقف'}.", ephemeral=True)
-
-    @discord.ui.button(
-        label="قائمة الانتظار",
-        emoji=EMOJI_MAP["queue"],
-        style=discord.ButtonStyle.secondary,
-        row=1,
-        custom_id="player:queue",
-    )
-    async def queue(self, button, interaction):
+    async def _on_queue(self, interaction: discord.Interaction):
         gid = self._gid(interaction)
         s = self.bot._state(gid)
         items = s.get("queue") or []
-        if not items:
-            await interaction.response.send_message("قائمة الانتظار فارغة.", ephemeral=True)
-            return
-        lines = [f"{i + 1}. {x['title']} — {x['uploader']}" for i, x in enumerate(items[:10])]
-        await interaction.response.send_message("قائمة الانتظار:\n" + "\n".join(lines), view=QueueSelectView(self.bot, gid, items), ephemeral=True)
-
-    @discord.ui.button(
-        label="خروج",
-        emoji=EMOJI_MAP["leave"],
-        style=discord.ButtonStyle.secondary,
-        row=2,
-        custom_id="player:leave",
-    )
-    async def leave(self, button, interaction):
-        await interaction.response.defer(ephemeral=True)
-        gid = self._gid(interaction)
-        asyncio.create_task(self.bot.leave_guild(gid))
-        await interaction.followup.send("خرج البوت من الروم.", ephemeral=True)
-
-    @discord.ui.button(
-        label="تحديث اللوحة",
-        emoji=EMOJI_MAP["refresh"],
-        style=discord.ButtonStyle.secondary,
-        row=2,
-        custom_id="player:refresh",
-    )
-    async def refresh(self, button, interaction):
-        gid = self._gid(interaction)
-        await interaction.response.defer(ephemeral=True)
-        panel_msg = self.bot._state(gid).get("panel_message")
-        panel_ch = panel_msg.channel if panel_msg else None
-        if isinstance(panel_ch, discord.TextChannel):
-            await self.bot.render_panel(gid, voice_channel=panel_ch, replace_old=True)
-        await interaction.followup.send("تم تحديث اللوحة.", ephemeral=True)
+        embed = build_queue_embed(items, title="قائمة الانتظار")
+        view = QueueSelectView(self.bot, gid, items) if items else None
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
 
 
 async def _start_bot_with_retry(bot: commands.Bot, token: str, label: str, delay: float = 0.0):
@@ -1662,6 +1796,7 @@ async def run_sudanship_hub():
     prefix = (os.getenv("HUB_PREFIX") or "!").strip() or "!"
     parent_bot = commands.Bot(command_prefix=prefix, intents=intents)
     parent_bot.hub = hub
+    hub.parent_bot = parent_bot
 
     @parent_bot.command(name="بانل")
     @commands.has_permissions(administrator=True)
