@@ -81,8 +81,9 @@ PANEL_BANNER_URL = os.getenv("PANEL_BANNER_URL", "").strip()
 HUB_BANNER_PATH = os.getenv("HUB_BANNER_PATH", "assets/hub_banner.jpg").strip()
 HUB_AVATARS_DIR = os.getenv("HUB_AVATARS_DIR", "assets/avatars").strip()
 PLAYER_CARD_PATH = os.getenv("PLAYER_CARD_PATH", "assets/player_card.jpg").strip()
+HUB_STATE_FILE = os.getenv("HUB_STATE_FILE", "/tmp/sudanship_hub_state.json").strip()
 HUB_BOT_COUNT = int(os.getenv("HUB_BOT_COUNT", "10"))
-HUB_AVATAR_SCALE = float(os.getenv("HUB_AVATAR_SCALE", "0.056"))
+HUB_AVATAR_SCALE = float(os.getenv("HUB_AVATAR_SCALE", "0.068"))
 
 DEFAULT_SLOT_LAYOUT = [
     (0.115, 0.505, HUB_AVATAR_SCALE),
@@ -576,6 +577,30 @@ def new_state():
     }
 
 
+def _save_hub_state(channel_id: int | None, message_id: int | None):
+    if not HUB_STATE_FILE or not channel_id or not message_id:
+        return
+    try:
+        parent = os.path.dirname(HUB_STATE_FILE)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(HUB_STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"channel_id": channel_id, "message_id": message_id}, f)
+    except Exception:
+        pass
+
+
+def _load_hub_state() -> tuple[int | None, int | None]:
+    if not HUB_STATE_FILE or not os.path.exists(HUB_STATE_FILE):
+        return None, None
+    try:
+        with open(HUB_STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data.get("channel_id"), data.get("message_id")
+    except Exception:
+        return None, None
+
+
 class MusicHubManager:
     def __init__(
         self,
@@ -604,6 +629,8 @@ class MusicHubManager:
         self.panel_message: discord.Message | None = None
         self.panel_channel: discord.TextChannel | None = None
         self._lock = asyncio.Lock()
+        self._dirty_event = asyncio.Event()
+        self._updater_task: asyncio.Task | None = None
         GLOBAL_HUB = self
 
     def register_worker(
@@ -712,8 +739,8 @@ class MusicHubManager:
 
         if busy:
             gray = ImageOps.grayscale(img).convert("RGBA")
-            img = Image.blend(gray, img, 0.2)
-            dark = Image.new("RGBA", (size, size), (12, 10, 9, 170))
+            img = Image.blend(gray, img, 0.15)
+            dark = Image.new("RGBA", (size, size), (10, 9, 8, 175))
             img = Image.alpha_composite(img, dark)
 
         out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -731,7 +758,6 @@ class MusicHubManager:
 
         w, h = base.size
         canvas = base.copy()
-        draw = ImageDraw.Draw(canvas)
 
         layout = _load_slot_layout(self.bot_count)
         for idx in range(1, min(self.bot_count, len(layout)) + 1):
@@ -746,41 +772,84 @@ class MusicHubManager:
             if avatar is not None:
                 canvas.paste(avatar, (cx - rad, cy - rad), avatar)
 
-            ring_color = (120, 110, 105, 160) if busy else (238, 196, 148, 240)
-            draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=ring_color, width=3)
-
         buf = io.BytesIO()
         canvas.save(buf, format="PNG", optimize=False, compress_level=3)
         buf.seek(0)
         return buf.getvalue()
 
-    async def refresh_panel(self, channel: discord.TextChannel | None = None, force_new: bool = False):
+    def schedule_edit(self):
+        self._dirty_event.set()
+        if self._updater_task is None or self._updater_task.done():
+            self._updater_task = asyncio.create_task(self._coalesced_updater())
+
+    async def _coalesced_updater(self):
+        try:
+            while True:
+                await self._dirty_event.wait()
+                self._dirty_event.clear()
+                await asyncio.sleep(0.35)
+                await self.edit_panel_only()
+        except asyncio.CancelledError:
+            return
+
+    async def _resolve_saved_message(self, channel: discord.TextChannel) -> discord.Message | None:
+        if self.panel_message is not None and self.panel_message.channel.id == channel.id:
+            return self.panel_message
+        saved_ch_id, saved_msg_id = _load_hub_state()
+        if saved_ch_id == channel.id and saved_msg_id:
+            try:
+                msg = await channel.fetch_message(saved_msg_id)
+                self.panel_message = msg
+                return msg
+            except Exception:
+                pass
+        return None
+
+    async def edit_panel_only(self):
         async with self._lock:
-            target = channel or self.panel_channel
+            target = self.panel_channel
             if target is None and self.panel_message is not None:
                 target = self.panel_message.channel
             if target is None:
                 return
-            self.panel_channel = target
+            msg = await self._resolve_saved_message(target)
+            if msg is None:
+                return
 
+            banner_bytes = await asyncio.to_thread(self.build_banner_bytes)
+            if not banner_bytes:
+                return
+            file = discord.File(io.BytesIO(banner_bytes), filename="hub_banner.png")
+            try:
+                await msg.edit(attachments=[file], view=HubSummonView(self))
+                _save_hub_state(target.id, msg.id)
+            except Exception as exc:
+                print(f"[HUB EDIT ERROR] {exc}", flush=True)
+
+    async def ensure_panel_from_command(self, channel: discord.TextChannel):
+        async with self._lock:
+            self.panel_channel = channel
             banner_bytes = await asyncio.to_thread(self.build_banner_bytes)
             file = discord.File(io.BytesIO(banner_bytes), filename="hub_banner.png") if banner_bytes else None
 
-            if self.panel_message is not None and not force_new and self.panel_message.channel.id == target.id:
+            msg = await self._resolve_saved_message(channel)
+            if msg is not None:
                 try:
                     if file is not None:
-                        await self.panel_message.edit(attachments=[file], view=HubSummonView(self))
+                        await msg.edit(attachments=[file], view=HubSummonView(self))
                     else:
-                        await self.panel_message.edit(view=HubSummonView(self))
+                        await msg.edit(view=HubSummonView(self))
+                    _save_hub_state(channel.id, msg.id)
                     return
                 except Exception:
                     pass
 
             try:
                 if file is not None:
-                    self.panel_message = await target.send(file=file, view=HubSummonView(self))
+                    self.panel_message = await channel.send(file=file, view=HubSummonView(self))
                 else:
-                    self.panel_message = await target.send(view=HubSummonView(self))
+                    self.panel_message = await channel.send(view=HubSummonView(self))
+                _save_hub_state(channel.id, self.panel_message.id)
             except Exception as exc:
                 print(f"[HUB PANEL ERROR] {exc}", flush=True)
 
@@ -814,11 +883,11 @@ class MusicHubManager:
         self.mark_busy(slot, interaction.guild.id, voice_channel.id)
         try:
             await st["summon_fn"](interaction.guild, voice_channel, text_channel)
-            asyncio.create_task(self.refresh_panel())
+            self.schedule_edit()
             await interaction.followup.send(f"تم استدعاء البوت رقم {slot}.", ephemeral=True)
         except Exception as exc:
             self.mark_free(slot)
-            asyncio.create_task(self.refresh_panel())
+            self.schedule_edit()
             await interaction.followup.send(f"تعذر الاستدعاء: `{exc}`", ephemeral=True)
 
     async def handle_bot_voice_update(self, guild: discord.Guild, bot_user_id: int, before_ch, after_ch):
@@ -832,7 +901,7 @@ class MusicHubManager:
             if isinstance(orig_ch, discord.VoiceChannel) and st["return_fn"]:
                 try:
                     await st["return_fn"](guild, orig_ch)
-                    asyncio.create_task(self.refresh_panel())
+                    self.schedule_edit()
                 except Exception:
                     pass
             return
@@ -847,10 +916,10 @@ class MusicHubManager:
                     except Exception:
                         pass
                 self.mark_free(slot)
-                asyncio.create_task(self.refresh_panel())
+                self.schedule_edit()
         elif after_ch is None and st["busy"]:
             self.mark_free(slot)
-            asyncio.create_task(self.refresh_panel())
+            self.schedule_edit()
 
 
 class HubSummonView(discord.ui.View):
@@ -974,7 +1043,7 @@ class MusicBot(commands.Bot):
             state["paused_elapsed"] = 0
             state["paused"] = False
             state["panel_voice_channel_id"] = new_channel.id
-            await self.render_panel(guild_id, voice_channel=new_channel, force_new=False)
+            await self.render_panel(guild_id, voice_channel=new_channel, replace_old=False)
             if not [m for m in new_channel.members if not m.bot]:
                 state["idle_task"] = asyncio.create_task(self._check_empty_after_delay(guild_id, new_channel.id))
         finally:
@@ -1029,7 +1098,7 @@ class MusicBot(commands.Bot):
             hub = self.hub or ACTIVE_HUBS_BY_GUILD.get(guild_id) or GLOBAL_HUB
             if hub is not None and self.slot is not None:
                 hub.mark_free(self.slot)
-                asyncio.create_task(hub.refresh_panel())
+                hub.schedule_edit()
         finally:
             state["switching_track"] = False
             state["play_lock"] = asyncio.Lock()
@@ -1075,13 +1144,13 @@ class MusicBot(commands.Bot):
                     st = self._state(guild_id)
                     if not st.get("current"):
                         continue
-                    await self.render_panel(guild_id, voice_channel=vc.channel, force_new=False)
+                    await self.render_panel(guild_id, voice_channel=vc.channel, replace_old=False)
             except asyncio.CancelledError:
                 return
 
         state["ticker_task"] = asyncio.create_task(_ticker())
 
-    async def render_panel(self, guild_id: int, voice_channel=None, force_new: bool = False):
+    async def render_panel(self, guild_id: int, voice_channel=None, replace_old: bool = False):
         state = self._state(guild_id)
         guild = self.get_guild(guild_id)
         if not guild:
@@ -1098,7 +1167,7 @@ class MusicBot(commands.Bot):
             file = discord.File(io.BytesIO(card_bytes), filename="player_card.png") if card_bytes else None
 
             msg = state.get("panel_message")
-            if msg is not None and not force_new and msg.channel.id == target_ch.id:
+            if msg is not None and not replace_old and msg.channel.id == target_ch.id:
                 try:
                     if file is not None:
                         await msg.edit(attachments=[file], view=PlayerView(self, guild_id))
@@ -1107,6 +1176,13 @@ class MusicBot(commands.Bot):
                     return msg
                 except Exception:
                     pass
+
+            if msg is not None and replace_old:
+                try:
+                    await msg.delete()
+                except Exception:
+                    pass
+                state["panel_message"] = None
 
             try:
                 if file is not None:
@@ -1127,7 +1203,7 @@ class MusicBot(commands.Bot):
         hub = self.hub or ACTIVE_HUBS_BY_GUILD.get(guild.id) or GLOBAL_HUB
         if hub is not None and self.slot is not None:
             hub.mark_busy(self.slot, guild.id, channel.id)
-        await self.render_panel(guild.id, voice_channel=channel, force_new=False)
+        await self.render_panel(guild.id, voice_channel=channel, replace_old=False)
         self._start_panel_ticker(guild.id)
         if not [m for m in channel.members if not m.bot]:
             state["idle_task"] = asyncio.create_task(self._check_empty_after_delay(guild.id, channel.id))
@@ -1205,7 +1281,7 @@ class MusicBot(commands.Bot):
                 state["skip_streak"] = 0
                 self._start_panel_ticker(guild_id)
                 print(f"[PLAYING] {item['title']}", flush=True)
-                asyncio.create_task(self.render_panel(guild_id, voice_channel=vc.channel, force_new=False))
+                asyncio.create_task(self.render_panel(guild_id, voice_channel=vc.channel, replace_old=False))
             except Exception as exc:
                 err_msg = str(exc)
                 if "DRM protected" in err_msg:
@@ -1234,13 +1310,14 @@ class MusicBot(commands.Bot):
             next_item = state["queue"].pop(0)
             await self.play_item(guild_id, next_item)
             return
+        # انتهت الأغنية ولا يوجد بعدها: امسح اللوحة القديمة ونزّل جديدة واحدة
         state["current"] = None
         state["current_thumb_bytes"] = None
         state["started_at"] = None
         state["paused_elapsed"] = 0
         state["paused"] = False
         state["skip_streak"] = 0
-        await self.render_panel(guild_id, voice_channel=guild.voice_client.channel, force_new=False)
+        await self.render_panel(guild_id, voice_channel=guild.voice_client.channel, replace_old=True)
 
     async def replace_search_queue(self, guild_id, query, voice_channel=None, requester=None):
         async with SEARCH_SEMAPHORE:
@@ -1262,7 +1339,7 @@ class MusicBot(commands.Bot):
                 first_item = state["queue"].pop(0)
                 await self.play_item(guild_id, first_item, requester=requester)
                 return results
-        await self.render_panel(guild_id, voice_channel=voice_channel, force_new=False)
+        await self.render_panel(guild_id, voice_channel=voice_channel, replace_old=False)
         return results
 
 
@@ -1385,7 +1462,7 @@ class PlayerView(discord.ui.View):
             s["paused"] = True
             if s.get("started_at"):
                 s["paused_elapsed"] = int(time.monotonic() - s["started_at"])
-            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, force_new=False))
+            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, replace_old=False))
             msg = "تم الإيقاف المؤقت."
         else:
             msg = "ما في تشغيل حالي."
@@ -1407,7 +1484,7 @@ class PlayerView(discord.ui.View):
             vc.resume()
             s["paused"] = False
             s["started_at"] = time.monotonic() - float(s.get("paused_elapsed") or 0)
-            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, force_new=False))
+            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, replace_old=False))
             msg = "تم الاستئناف."
         else:
             msg = "التشغيل غير متوقف مؤقتاً."
@@ -1429,7 +1506,7 @@ class PlayerView(discord.ui.View):
         if vc and vc.source and hasattr(vc.source, "volume"):
             vc.source.volume = s["volume"]
         if vc and vc.channel:
-            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, force_new=False))
+            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, replace_old=False))
         await interaction.followup.send(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
 
     @discord.ui.button(
@@ -1448,7 +1525,7 @@ class PlayerView(discord.ui.View):
         if vc and vc.source and hasattr(vc.source, "volume"):
             vc.source.volume = s["volume"]
         if vc and vc.channel:
-            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, force_new=False))
+            asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, replace_old=False))
         await interaction.followup.send(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
 
     @discord.ui.button(
@@ -1506,7 +1583,7 @@ class PlayerView(discord.ui.View):
         gid = self._gid(interaction)
         await interaction.response.defer(ephemeral=True)
         vc_ch = interaction.guild.voice_client.channel if interaction.guild and interaction.guild.voice_client else None
-        await self.bot.render_panel(gid, voice_channel=vc_ch, force_new=False)
+        await self.bot.render_panel(gid, voice_channel=vc_ch, replace_old=False)
         await interaction.followup.send("تم تحديث اللوحة.", ephemeral=True)
 
 
@@ -1562,13 +1639,23 @@ async def run_sudanship_hub():
     @commands.has_permissions(administrator=True)
     async def panel_ar(ctx: commands.Context):
         if isinstance(ctx.channel, discord.TextChannel):
-            await hub.refresh_panel(ctx.channel, force_new=True)
+            await hub.ensure_panel_from_command(ctx.channel)
 
     @parent_bot.event
     async def on_ready():
         parent_bot.add_view(HubSummonView(hub))
         for g in parent_bot.guilds:
             ACTIVE_HUBS_BY_GUILD[g.id] = hub
+        saved_ch_id, saved_msg_id = _load_hub_state()
+        if saved_ch_id and saved_msg_id:
+            ch = parent_bot.get_channel(saved_ch_id)
+            if isinstance(ch, discord.TextChannel):
+                hub.panel_channel = ch
+                try:
+                    hub.panel_message = await ch.fetch_message(saved_msg_id)
+                    hub.schedule_edit()
+                except Exception:
+                    pass
         print(f"[HUB READY] {parent_bot.user} | slots={len(child_entries)}", flush=True)
 
     children: list[tuple[int, MusicBot]] = []
@@ -1593,7 +1680,7 @@ async def run_sudanship_hub():
                 if child.is_ready() and not child.is_closed():
                     await hub.sync_bot_avatar(slot, child)
             if hub.panel_channel is not None and parent_bot.is_ready() and not parent_bot.is_closed():
-                await hub.refresh_panel(force_new=False)
+                hub.schedule_edit()
             await asyncio.sleep(300)
 
     tasks.append(asyncio.create_task(_periodic_hub_sync()))
