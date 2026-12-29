@@ -13,7 +13,16 @@ from typing import Awaitable, Callable
 
 import discord
 from discord.ext import commands
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+try:
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+    PIL_AVAILABLE = True
+except Exception:
+    Image = None
+    ImageDraw = None
+    ImageFont = None
+    ImageOps = None
+    PIL_AVAILABLE = False
 
 
 BLOCKED_WORDS = (
@@ -85,11 +94,6 @@ SLOT_LAYOUT = [
 
 
 def load_child_tokens_from_env(max_slots: int = HUB_BOT_COUNT) -> list[tuple[int, str]]:
-    """
-    يقرأ توكنات البوتات الفرعية بنفس التسمية في Railway:
-    slot 1 -> CHILD_TOKEN
-    slot 2..10 -> CHILD_TOKEN_2 .. CHILD_TOKEN_10
-    """
     tokens: list[tuple[int, str]] = []
     first = (os.getenv("CHILD_TOKEN") or os.getenv("CHILD_TOKEN_1") or "").strip()
     if first:
@@ -353,6 +357,8 @@ def _download_bytes(url: str) -> bytes | None:
 
 
 def _load_font(size: int):
+    if not PIL_AVAILABLE:
+        return None
     candidates = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
@@ -377,7 +383,10 @@ def _resolve_existing_image(path: str) -> str | None:
     return None
 
 
-def build_player_card_bytes(state: dict) -> bytes:
+def build_player_card_bytes(state: dict) -> bytes | None:
+    if not PIL_AVAILABLE:
+        return None
+
     card_path = _resolve_existing_image(PLAYER_CARD_PATH)
     if card_path:
         base = Image.open(card_path).convert("RGBA")
@@ -574,7 +583,9 @@ class MusicHubManager:
                 return i
         return None
 
-    def _load_avatar(self, slot: int, size: int, busy: bool) -> Image.Image:
+    def _load_avatar(self, slot: int, size: int, busy: bool):
+        if not PIL_AVAILABLE:
+            return None
         img = None
         avatar_bytes = self.slots[slot].get("avatar_bytes")
         if avatar_bytes:
@@ -609,7 +620,9 @@ class MusicHubManager:
         out.paste(img, (0, 0), mask)
         return out
 
-    def build_banner_bytes(self) -> bytes:
+    def build_banner_bytes(self) -> bytes | None:
+        if not PIL_AVAILABLE:
+            return None
         banner_path = _resolve_existing_image(self.base_banner_path)
         if banner_path:
             base = Image.open(banner_path).convert("RGBA")
@@ -629,7 +642,8 @@ class MusicHubManager:
 
             busy = self.slots[idx]["busy"]
             avatar = self._load_avatar(idx, size, busy=busy)
-            canvas.paste(avatar, (cx - rad, cy - rad), avatar)
+            if avatar is not None:
+                canvas.paste(avatar, (cx - rad, cy - rad), avatar)
 
             ring_color = (120, 110, 105, 160) if busy else (238, 196, 148, 240)
             draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=ring_color, width=3)
@@ -648,16 +662,20 @@ class MusicHubManager:
                 return
             self.panel_channel = target
 
-            banner_bytes = await asyncio.to_thread(self.build_banner_bytes)
-            file = discord.File(io.BytesIO(banner_bytes), filename="sudanship_hub.png")
-
             free_count = sum(1 for st in self.slots.values() if not st["busy"])
             embed = discord.Embed(
                 title="Sudanship Music Hub",
                 description=f"المتاح حالياً: {free_count} / {self.bot_count}",
                 color=0x3B2316,
             )
-            embed.set_image(url="attachment://sudanship_hub.png")
+
+            banner_bytes = await asyncio.to_thread(self.build_banner_bytes)
+            file = None
+            if banner_bytes:
+                file = discord.File(io.BytesIO(banner_bytes), filename="sudanship_hub.png")
+                embed.set_image(url="attachment://sudanship_hub.png")
+            elif PANEL_BANNER_URL:
+                embed.set_image(url=PANEL_BANNER_URL)
 
             if self.panel_message is not None:
                 try:
@@ -666,7 +684,10 @@ class MusicHubManager:
                     pass
                 self.panel_message = None
 
-            self.panel_message = await target.send(embed=embed, file=file, view=HubSummonView(self))
+            if file is not None:
+                self.panel_message = await target.send(embed=embed, file=file, view=HubSummonView(self))
+            else:
+                self.panel_message = await target.send(embed=embed, view=HubSummonView(self))
 
     async def handle_summon_interaction(self, interaction: discord.Interaction):
         member = interaction.user
@@ -733,7 +754,7 @@ class MusicHubManager:
 
 
 class HubSummonView(discord.ui.View):
-    def __init__(self, hub: MusicHubManager):
+    def __init__(self, hub: MusicHubManager | None = None):
         super().__init__(timeout=None)
         self.hub = hub
 
@@ -744,7 +765,17 @@ class HubSummonView(discord.ui.View):
         custom_id="sudanship:hub_summon",
     )
     async def summon(self, button: discord.ui.Button, interaction: discord.Interaction):
-        await self.hub.handle_summon_interaction(interaction)
+        if self.hub is not None:
+            await self.hub.handle_summon_interaction(interaction)
+        else:
+            await interaction.response.send_message("النظام قيد التهيئة.", ephemeral=True)
+
+
+class SummonView(HubSummonView):
+    def __init__(self, child=None):
+        hub = getattr(child, "hub", None) if child is not None else None
+        super().__init__(hub=hub)
+        self.child = child
 
 
 class MusicBot(commands.Bot):
@@ -939,6 +970,20 @@ class MusicBot(commands.Bot):
 
         state["ticker_task"] = asyncio.create_task(_ticker())
 
+    def _make_fallback_embed(self, state: dict) -> discord.Embed:
+        item = state.get("current")
+        title = item["title"] if item else "لا توجد مادة قيد التشغيل"
+        desc = f"**{title}**"
+        if item:
+            desc += f"\nالفنان: {item.get('uploader', 'غير معروف')} | المدة: {fmt_time(item.get('duration'))}"
+        desc += f"\nالصوت: {int(round(state.get('volume', 0.5) * 100))}% | التكرار: {'مفعل' if state.get('loop') else 'متوقف'}"
+        if state.get("requester_name"):
+            desc += f"\nبواسطة: @{state['requester_name']}"
+        embed = discord.Embed(title="مشغل الصوت", description=desc, color=0x3B2316)
+        if item and item.get("thumbnail"):
+            embed.set_image(url=item["thumbnail"])
+        return embed
+
     async def render_panel(self, guild_id: int, voice_channel=None, force_new: bool = False):
         state = self._state(guild_id)
         guild = self.get_guild(guild_id)
@@ -953,14 +998,21 @@ class MusicBot(commands.Bot):
 
         async with state["panel_lock"]:
             card_bytes = await asyncio.to_thread(build_player_card_bytes, state)
-            file = discord.File(io.BytesIO(card_bytes), filename="player_card.png")
-            embed = discord.Embed(color=0x3B2316)
-            embed.set_image(url="attachment://player_card.png")
+            file = None
+            if card_bytes:
+                file = discord.File(io.BytesIO(card_bytes), filename="player_card.png")
+                embed = discord.Embed(color=0x3B2316)
+                embed.set_image(url="attachment://player_card.png")
+            else:
+                embed = self._make_fallback_embed(state)
 
             msg = state.get("panel_message")
             if msg is not None and not force_new and msg.channel.id == target_ch.id:
                 try:
-                    await msg.edit(embed=embed, attachments=[file], view=PlayerView(self, guild_id))
+                    if file is not None:
+                        await msg.edit(embed=embed, attachments=[file], view=PlayerView(self, guild_id))
+                    else:
+                        await msg.edit(embed=embed, view=PlayerView(self, guild_id))
                     return msg
                 except Exception:
                     pass
@@ -973,7 +1025,10 @@ class MusicBot(commands.Bot):
                 state["panel_message"] = None
 
             try:
-                msg = await target_ch.send(embed=embed, file=file, view=PlayerView(self, guild_id))
+                if file is not None:
+                    msg = await target_ch.send(embed=embed, file=file, view=PlayerView(self, guild_id))
+                else:
+                    msg = await target_ch.send(embed=embed, view=PlayerView(self, guild_id))
                 state["panel_message"] = msg
                 return msg
             except Exception as exc:
