@@ -82,19 +82,47 @@ HUB_BANNER_PATH = os.getenv("HUB_BANNER_PATH", "assets/hub_banner.jpg").strip()
 HUB_AVATARS_DIR = os.getenv("HUB_AVATARS_DIR", "assets/avatars").strip()
 PLAYER_CARD_PATH = os.getenv("PLAYER_CARD_PATH", "assets/player_card.jpg").strip()
 HUB_BOT_COUNT = int(os.getenv("HUB_BOT_COUNT", "10"))
+HUB_AVATAR_SCALE = float(os.getenv("HUB_AVATAR_SCALE", "0.056"))
 
-SLOT_LAYOUT = [
-    (0.115, 0.505, 0.042),
-    (0.195, 0.505, 0.042),
-    (0.285, 0.505, 0.042),
-    (0.365, 0.505, 0.042),
-    (0.455, 0.505, 0.042),
-    (0.545, 0.505, 0.042),
-    (0.635, 0.505, 0.042),
-    (0.715, 0.505, 0.042),
-    (0.805, 0.505, 0.042),
-    (0.885, 0.505, 0.042),
+DEFAULT_SLOT_LAYOUT = [
+    (0.115, 0.505, HUB_AVATAR_SCALE),
+    (0.195, 0.505, HUB_AVATAR_SCALE),
+    (0.285, 0.505, HUB_AVATAR_SCALE),
+    (0.365, 0.505, HUB_AVATAR_SCALE),
+    (0.455, 0.505, HUB_AVATAR_SCALE),
+    (0.545, 0.505, HUB_AVATAR_SCALE),
+    (0.635, 0.505, HUB_AVATAR_SCALE),
+    (0.715, 0.505, HUB_AVATAR_SCALE),
+    (0.805, 0.505, HUB_AVATAR_SCALE),
+    (0.885, 0.505, HUB_AVATAR_SCALE),
 ]
+
+
+def _load_slot_layout(count: int) -> list[tuple[float, float, float]]:
+    raw = (os.getenv("HUB_SLOT_COORDS") or "").strip()
+    coords: list[tuple[float, float, float]] = []
+    if raw:
+        for part in raw.split(";"):
+            nums = [x.strip() for x in part.split(",") if x.strip()]
+            if len(nums) >= 2:
+                try:
+                    cx = float(nums[0])
+                    cy = float(nums[1])
+                    rad = float(nums[2]) if len(nums) >= 3 else HUB_AVATAR_SCALE
+                    coords.append((cx, cy, rad))
+                except ValueError:
+                    pass
+    if len(coords) >= count:
+        return coords[:count]
+    out = list(DEFAULT_SLOT_LAYOUT)
+    while len(out) < count:
+        idx = len(out)
+        cx = 0.08 + (0.84 * (idx / max(1, count - 1)))
+        out.append((cx, 0.505, HUB_AVATAR_SCALE))
+    return out[:count]
+
+
+SLOT_LAYOUT = _load_slot_layout(HUB_BOT_COUNT)
 
 GLOBAL_HUB = None
 ACTIVE_HUBS_BY_GUILD: dict[int, "MusicHubManager"] = {}
@@ -416,10 +444,15 @@ def _resolve_hub_banner_file(banner_path: str) -> str | None:
 
 
 def _resolve_slot_avatar_file(avatars_dir: str, slot: int) -> str | None:
-    for name in (f"{slot}", f"slot_{slot}", f"bot_{slot}"):
-        p = _resolve_existing_image(os.path.join(avatars_dir, f"{name}.png"))
-        if p:
-            return p
+    dirs = [avatars_dir, "assets", "."]
+    names = (f"{slot}", f"slot_{slot}", f"bot_{slot}", f"avatar_{slot}", f"music_{slot}")
+    for d in dirs:
+        if not d:
+            continue
+        for name in names:
+            p = _resolve_existing_image(os.path.join(d, f"{name}.png"))
+            if p:
+                return p
     return None
 
 
@@ -673,7 +706,7 @@ class MusicHubManager:
         if img is None:
             return None
 
-        img = ImageOps.fit(img, (size, size), method=Image.Resampling.BILINEAR)
+        img = ImageOps.fit(img, (size, size), method=Image.Resampling.LANCZOS)
         mask = Image.new("L", (size, size), 0)
         ImageDraw.Draw(mask).ellipse((0, 0, size, size), fill=255)
 
@@ -700,11 +733,12 @@ class MusicHubManager:
         canvas = base.copy()
         draw = ImageDraw.Draw(canvas)
 
-        for idx in range(1, min(self.bot_count, len(SLOT_LAYOUT)) + 1):
-            cx_r, cy_r, rad_r = SLOT_LAYOUT[idx - 1]
+        layout = _load_slot_layout(self.bot_count)
+        for idx in range(1, min(self.bot_count, len(layout)) + 1):
+            cx_r, cy_r, rad_r = layout[idx - 1]
             cx = int(w * cx_r)
             cy = int(h * cy_r)
-            rad = int(min(w, h) * rad_r)
+            rad = max(14, int(min(w, h) * rad_r))
             size = rad * 2
 
             busy = self.slots[idx]["busy"]
@@ -720,7 +754,7 @@ class MusicHubManager:
         buf.seek(0)
         return buf.getvalue()
 
-    async def refresh_panel(self, channel: discord.TextChannel | None = None):
+    async def refresh_panel(self, channel: discord.TextChannel | None = None, force_new: bool = False):
         async with self._lock:
             target = channel or self.panel_channel
             if target is None and self.panel_message is not None:
@@ -732,12 +766,15 @@ class MusicHubManager:
             banner_bytes = await asyncio.to_thread(self.build_banner_bytes)
             file = discord.File(io.BytesIO(banner_bytes), filename="hub_banner.png") if banner_bytes else None
 
-            if self.panel_message is not None:
+            if self.panel_message is not None and not force_new and self.panel_message.channel.id == target.id:
                 try:
-                    await self.panel_message.delete()
+                    if file is not None:
+                        await self.panel_message.edit(attachments=[file], view=HubSummonView(self))
+                    else:
+                        await self.panel_message.edit(view=HubSummonView(self))
+                    return
                 except Exception:
                     pass
-                self.panel_message = None
 
             try:
                 if file is not None:
@@ -795,6 +832,7 @@ class MusicHubManager:
             if isinstance(orig_ch, discord.VoiceChannel) and st["return_fn"]:
                 try:
                     await st["return_fn"](guild, orig_ch)
+                    asyncio.create_task(self.refresh_panel())
                 except Exception:
                     pass
             return
@@ -809,10 +847,10 @@ class MusicHubManager:
                     except Exception:
                         pass
                 self.mark_free(slot)
-                await self.refresh_panel()
+                asyncio.create_task(self.refresh_panel())
         elif after_ch is None and st["busy"]:
             self.mark_free(slot)
-            await self.refresh_panel()
+            asyncio.create_task(self.refresh_panel())
 
 
 class HubSummonView(discord.ui.View):
@@ -936,7 +974,7 @@ class MusicBot(commands.Bot):
             state["paused_elapsed"] = 0
             state["paused"] = False
             state["panel_voice_channel_id"] = new_channel.id
-            await self.render_panel(guild_id, voice_channel=new_channel, force_new=True)
+            await self.render_panel(guild_id, voice_channel=new_channel, force_new=False)
             if not [m for m in new_channel.members if not m.bot]:
                 state["idle_task"] = asyncio.create_task(self._check_empty_after_delay(guild_id, new_channel.id))
         finally:
@@ -1070,13 +1108,6 @@ class MusicBot(commands.Bot):
                 except Exception:
                     pass
 
-            if msg is not None:
-                try:
-                    await msg.delete()
-                except Exception:
-                    pass
-                state["panel_message"] = None
-
             try:
                 if file is not None:
                     msg = await target_ch.send(file=file, view=PlayerView(self, guild_id))
@@ -1096,7 +1127,7 @@ class MusicBot(commands.Bot):
         hub = self.hub or ACTIVE_HUBS_BY_GUILD.get(guild.id) or GLOBAL_HUB
         if hub is not None and self.slot is not None:
             hub.mark_busy(self.slot, guild.id, channel.id)
-        await self.render_panel(guild.id, voice_channel=channel, force_new=True)
+        await self.render_panel(guild.id, voice_channel=channel, force_new=False)
         self._start_panel_ticker(guild.id)
         if not [m for m in channel.members if not m.bot]:
             state["idle_task"] = asyncio.create_task(self._check_empty_after_delay(guild.id, channel.id))
@@ -1531,7 +1562,7 @@ async def run_sudanship_hub():
     @commands.has_permissions(administrator=True)
     async def panel_ar(ctx: commands.Context):
         if isinstance(ctx.channel, discord.TextChannel):
-            await hub.refresh_panel(ctx.channel)
+            await hub.refresh_panel(ctx.channel, force_new=True)
 
     @parent_bot.event
     async def on_ready():
@@ -1562,7 +1593,7 @@ async def run_sudanship_hub():
                 if child.is_ready() and not child.is_closed():
                     await hub.sync_bot_avatar(slot, child)
             if hub.panel_channel is not None and parent_bot.is_ready() and not parent_bot.is_closed():
-                await hub.refresh_panel()
+                await hub.refresh_panel(force_new=False)
             await asyncio.sleep(300)
 
     tasks.append(asyncio.create_task(_periodic_hub_sync()))
