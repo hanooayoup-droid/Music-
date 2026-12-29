@@ -15,11 +15,12 @@ import discord
 from discord.ext import commands
 
 try:
-    from PIL import Image, ImageDraw, ImageFont, ImageOps
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
     PIL_AVAILABLE = True
 except Exception:
     Image = None
     ImageDraw = None
+    ImageFilter = None
     ImageFont = None
     ImageOps = None
     PIL_AVAILABLE = False
@@ -337,14 +338,14 @@ def resolve_stream(url: str):
 
 def fmt_time(seconds):
     if not seconds:
-        return "0:00"
+        return "00:00"
     seconds = max(0, int(seconds))
     hrs = seconds // 3600
     mins = (seconds % 3600) // 60
     secs = seconds % 60
     if hrs > 0:
         return f"{hrs}:{mins:02d}:{secs:02d}"
-    return f"{mins}:{secs:02d}"
+    return f"{mins:02d}:{secs:02d}"
 
 
 def _download_bytes(url: str) -> bytes | None:
@@ -363,8 +364,9 @@ def _load_font(size: int):
     if not PIL_AVAILABLE:
         return None
     candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
     ]
     for path in candidates:
         if os.path.exists(path):
@@ -392,21 +394,40 @@ def build_player_card_bytes(state: dict) -> bytes | None:
 
     card_path = _resolve_existing_image(PLAYER_CARD_PATH)
     if card_path:
-        base = Image.open(card_path).convert("RGBA")
+        base_card = Image.open(card_path).convert("RGBA")
     else:
-        base = Image.new("RGBA", (1280, 380), (168, 128, 98, 255))
+        base_card = Image.new("RGBA", (1280, 380), (42, 34, 30, 255))
 
-    w, h = base.size
-    canvas = base.copy()
-    draw = ImageDraw.Draw(canvas)
-
+    w, h = base_card.size
     item = state.get("current") or {}
     requester_name = state.get("requester_name") or "member"
     requester_avatar = state.get("requester_avatar_bytes")
     thumb_bytes = state.get("current_thumb_bytes")
 
-    av_size = max(44, int(h * 0.13))
-    av_x = int(w * 0.145)
+    # صورة الغلاف الكاملة كخلفية للكارد (بدون قص مربع)
+    if thumb_bytes:
+        try:
+            bg_img = Image.open(io.BytesIO(thumb_bytes)).convert("RGBA")
+            bg_img = ImageOps.fit(bg_img, (w, h), method=Image.Resampling.LANCZOS)
+            bg_img = bg_img.filter(ImageFilter.GaussianBlur(radius=2))
+            overlay = Image.new("RGBA", (w, h), (14, 12, 11, 145))
+            canvas = Image.alpha_composite(bg_img, overlay)
+        except Exception:
+            canvas = base_card.copy()
+    else:
+        canvas = base_card.copy()
+
+    # دمج قالب الكارد الأصلي (Playing / sdnship | music / أزراره) فوق الخلفية الكاملة
+    if card_path:
+        card_tint = base_card.copy()
+        card_tint.putalpha(135)
+        canvas = Image.alpha_composite(canvas, card_tint)
+
+    draw = ImageDraw.Draw(canvas)
+
+    # بروفايل العضو المستدعي أعلى اليسار
+    av_size = max(36, int(h * 0.12))
+    av_x = int(w * 0.032)
     av_y = int(h * 0.085)
     if requester_avatar:
         try:
@@ -418,37 +439,33 @@ def build_player_card_bytes(state: dict) -> bytes | None:
         except Exception:
             pass
 
-    font_title = _load_font(max(20, int(h * 0.068)))
-    font_sub = _load_font(max(15, int(h * 0.048)))
-    font_small = _load_font(max(14, int(h * 0.044)))
+    font_title = _load_font(max(24, int(h * 0.095)))
+    font_sub = _load_font(max(16, int(h * 0.062)))
+    font_small = _load_font(max(15, int(h * 0.056)))
 
-    draw.text((av_x + av_size + 12, av_y + 6), f"@{requester_name}", fill=(255, 248, 240, 255), font=font_small)
+    # Playing by @العضو (يدعم الأسماء المزخرفة)
+    req_x = av_x + av_size + 12
+    draw.text((req_x, av_y + 6), f"Playing by @{requester_name}", fill=(255, 250, 245, 255), font=font_small)
 
-    cover_size = max(110, int(h * 0.36))
-    cover_x = int(w * 0.055)
-    cover_y = int(h * 0.30)
-    if thumb_bytes:
-        try:
-            cov = Image.open(io.BytesIO(thumb_bytes)).convert("RGBA")
-            cov = ImageOps.fit(cov, (cover_size, cover_size), method=Image.Resampling.LANCZOS)
-            canvas.paste(cov, (cover_x, cover_y))
-        except Exception:
-            draw.rectangle((cover_x, cover_y, cover_x + cover_size, cover_y + cover_size), fill=(72, 46, 30, 255))
-    else:
-        draw.rectangle((cover_x, cover_y, cover_x + cover_size, cover_y + cover_size), fill=(72, 46, 30, 255))
+    # عنوان المادة والفنان (يدعم الأسماء المزخرفة)
+    title_txt = (item.get("title") or "No track playing")[:48]
+    artist_txt = (item.get("uploader") or "")[:40]
+    text_right_x = int(w * 0.965)
 
-    title_txt = (item.get("title") or "No track playing")[:42]
-    artist_txt = (item.get("uploader") or "")[:36]
-    text_x = cover_x + cover_size + 24
-    draw.text((text_x, cover_y + 10), title_txt, fill=(255, 250, 245, 255), font=font_title)
+    title_bbox = draw.textbbox((0, 0), title_txt, font=font_title)
+    title_w = title_bbox[2] - title_bbox[0]
+    draw.text((max(int(w * 0.04), text_right_x - title_w), int(h * 0.34)), title_txt, fill=(255, 252, 248, 255), font=font_title)
+
     if artist_txt:
-        draw.text((text_x, cover_y + 52), artist_txt, fill=(242, 226, 210, 240), font=font_sub)
+        sub_bbox = draw.textbbox((0, 0), artist_txt, font=font_sub)
+        sub_w = sub_bbox[2] - sub_bbox[0]
+        draw.text((max(int(w * 0.04), text_right_x - sub_w), int(h * 0.49)), artist_txt, fill=(238, 224, 210, 240), font=font_sub)
 
+    # نسبة الصوت بجانب علامة الصوت
     vol_pct = int(round(state.get("volume", 0.5) * 100))
-    vol_x = int(w * 0.935)
-    vol_y = int(h * 0.65)
-    draw.text((vol_x, vol_y), f"{vol_pct}%", fill=(255, 248, 240, 255), font=font_small)
+    draw.text((int(w * 0.915), int(h * 0.655)), f"{vol_pct}%", fill=(255, 250, 245, 255), font=font_small)
 
+    # حساب الوقت والشريط وتحديث الدقائق تحت الشريط
     duration = int(item.get("duration") or 0)
     elapsed = 0
     if state.get("current"):
@@ -459,20 +476,19 @@ def build_player_card_bytes(state: dict) -> bytes | None:
         if duration > 0:
             elapsed = min(elapsed, duration)
 
-    bar_x1 = int(w * 0.055)
-    bar_x2 = int(w * 0.945)
+    bar_x1 = int(w * 0.04)
+    bar_x2 = int(w * 0.96)
     bar_y = int(h * 0.81)
     ratio = (elapsed / duration) if duration > 0 else 0.0
     ratio = max(0.0, min(1.0, ratio))
     fill_x = bar_x1 + int((bar_x2 - bar_x1) * ratio)
 
-    draw.line((bar_x1, bar_y, bar_x2, bar_y), fill=(255, 244, 234, 130), width=6)
+    draw.line((bar_x1, bar_y, bar_x2, bar_y), fill=(255, 244, 234, 120), width=6)
     draw.line((bar_x1, bar_y, fill_x, bar_y), fill=(255, 255, 255, 255), width=7)
 
     time_y = bar_y + 12
-    draw.text((bar_x1, time_y), fmt_time(elapsed), fill=(255, 248, 240, 245), font=font_small)
     dur_label = fmt_time(duration) if duration > 0 else "LIVE"
-    draw.text((bar_x2 - 58, time_y), dur_label, fill=(255, 248, 240, 245), font=font_small)
+    draw.text((bar_x1, time_y), f"{fmt_time(elapsed)} / {dur_label}", fill=(255, 250, 245, 250), font=font_small)
 
     buf = io.BytesIO()
     canvas.save(buf, format="PNG", optimize=True)
@@ -578,6 +594,17 @@ class MusicHubManager:
         st["busy"] = False
         st["guild_id"] = None
         st["channel_id"] = None
+
+    def user_already_has_bot_in_channel(self, guild: discord.Guild, channel_id: int) -> bool:
+        for st in self.slots.values():
+            if st["busy"] and st["guild_id"] == guild.id and st["channel_id"] == channel_id:
+                return True
+        ch = guild.get_channel(channel_id)
+        if isinstance(ch, discord.VoiceChannel):
+            bot_ids = {st["bot_user_id"] for st in self.slots.values() if st["bot_user_id"]}
+            if any(m.id in bot_ids for m in ch.members):
+                return True
+        return False
 
     def find_free_slot(self) -> int | None:
         for i in range(1, self.bot_count + 1):
@@ -712,6 +739,11 @@ class MusicHubManager:
             await interaction.followup.send("ادخل روم صوتي أولاً.", ephemeral=True)
             return
 
+        voice_channel = member.voice.channel
+        if self.user_already_has_bot_in_channel(interaction.guild, voice_channel.id):
+            await interaction.followup.send("لديك بوت في رومك", ephemeral=True)
+            return
+
         slot = self.find_free_slot()
         if slot is None:
             await interaction.followup.send("جميع البوتات مشغولة حالياً.", ephemeral=True)
@@ -723,7 +755,6 @@ class MusicHubManager:
             return
 
         st = self.slots[slot]
-        voice_channel = member.voice.channel
         text_channel = interaction.channel if isinstance(interaction.channel, discord.TextChannel) else None
 
         self.mark_busy(slot, interaction.guild.id, voice_channel.id)
@@ -1466,21 +1497,23 @@ async def run_sudanship_hub():
     intents = discord.Intents.default()
     intents.guilds = True
     intents.voice_states = True
+    intents.message_content = True
 
-    parent_bot = commands.Bot(intents=intents)
+    prefix = (os.getenv("HUB_PREFIX") or "!").strip() or "!"
+    parent_bot = commands.Bot(command_prefix=prefix, intents=intents)
     parent_bot.hub = hub
-    panel_channel_id_raw = (os.getenv("HUB_PANEL_CHANNEL_ID") or "").strip()
-    panel_channel_id = int(panel_channel_id_raw) if panel_channel_id_raw.isdigit() else None
+
+    @parent_bot.command(name="بانل")
+    @commands.has_permissions(administrator=True)
+    async def panel_ar(ctx: commands.Context):
+        if isinstance(ctx.channel, discord.TextChannel):
+            await hub.refresh_panel(ctx.channel)
 
     @parent_bot.event
     async def on_ready():
         parent_bot.add_view(HubSummonView(hub))
         for g in parent_bot.guilds:
             ACTIVE_HUBS_BY_GUILD[g.id] = hub
-        if panel_channel_id:
-            ch = parent_bot.get_channel(panel_channel_id)
-            if isinstance(ch, discord.TextChannel):
-                await hub.refresh_panel(ch)
         print(f"[HUB READY] {parent_bot.user} | slots={len(child_entries)}", flush=True)
 
     children: list[MusicBot] = []
