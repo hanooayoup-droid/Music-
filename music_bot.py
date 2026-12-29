@@ -101,6 +101,7 @@ HUB_STATE_FILE = os.getenv("HUB_STATE_FILE", "/tmp/sudanship_hub_state.json").st
 MUSIC_LOG_FILE = os.getenv("MUSIC_LOG_FILE", "/tmp/sudanship_music_log.json").strip()
 HUB_BOT_COUNT = int(os.getenv("HUB_BOT_COUNT", "10"))
 HUB_AVATAR_SCALE = float(os.getenv("HUB_AVATAR_SCALE", "0.068"))
+FFMPEG_AUDIO_BITRATE = (os.getenv("FFMPEG_AUDIO_BITRATE") or "128k").strip()
 
 DEFAULT_SLOT_LAYOUT = [
     (0.115, 0.505, HUB_AVATAR_SCALE),
@@ -458,6 +459,18 @@ def _run_search_engine(
     return results
 
 
+def _prune_search_cache():
+    if len(SEARCH_CACHE) <= 128:
+        return
+    now = time.monotonic()
+    expired = [k for k, (ts, _) in SEARCH_CACHE.items() if (now - ts) >= SEARCH_CACHE_TTL]
+    for k in expired:
+        SEARCH_CACHE.pop(k, None)
+    if len(SEARCH_CACHE) > 256:
+        for k in list(SEARCH_CACHE.keys())[:128]:
+            SEARCH_CACHE.pop(k, None)
+
+
 def media_search(query: str, preferred_engine: str | None = None) -> list[dict]:
     raw = " ".join((query or "").strip().split())
     if not raw:
@@ -511,6 +524,7 @@ def media_search(query: str, preferred_engine: str | None = None) -> list[dict]:
 
     final_items = items[:25]
     if final_items:
+        _prune_search_cache()
         SEARCH_CACHE[cache_key] = (time.monotonic(), [dict(x) for x in final_items])
     return final_items
 
@@ -623,6 +637,11 @@ def _normalize_fancy_text(text: str, fallback: str = "") -> str:
             cleaned.append(ch)
     result = " ".join("".join(cleaned).split()).strip()
     return result or fallback
+
+
+def _sanitize_for_canvas(text: str) -> str:
+    """Backward-compatible alias required by external patch modules (e.g. panel_fix.py)."""
+    return _normalize_fancy_text(text, fallback="member")
 
 
 def _font_candidates() -> list[str]:
@@ -823,6 +842,8 @@ def new_state():
         "play_lock": None,
         "play_generation": 0,
         "skip_streak": 0,
+        "tracks_played": 0,
+        "errors_count": 0,
     }
 
 
@@ -1023,6 +1044,27 @@ class MusicHubManager:
             if st["bot_user_id"] == user_id:
                 return i
         return None
+
+    def build_health_embed(self, guild: discord.Guild) -> discord.Embed:
+        busy_count = sum(1 for st in self.slots.values() if st["busy"] and st["guild_id"] == guild.id)
+        ready_count = sum(
+            1
+            for st in self.slots.values()
+            if st.get("bot_ref") and st["bot_ref"].is_ready() and not st["bot_ref"].is_closed()
+        )
+        embed = discord.Embed(title="Music Hub Health", color=0x5C3A28)
+        embed.add_field(name="Ready Workers", value=f"{ready_count}/{self.bot_count}", inline=True)
+        embed.add_field(name="Active Slots", value=str(busy_count), inline=True)
+        embed.add_field(name="Audio Bitrate", value=FFMPEG_AUDIO_BITRATE, inline=True)
+        lines = []
+        for slot, st in self.slots.items():
+            ref = st.get("bot_ref")
+            online = bool(ref and ref.is_ready() and not ref.is_closed())
+            status = "BUSY" if st["busy"] else ("FREE" if online else "OFFLINE")
+            ch_txt = f"<#{st['channel_id']}>" if st["busy"] and st.get("channel_id") else "-"
+            lines.append(f"`Slot #{slot:02d}` — **{status}** ({ch_txt})")
+        embed.description = "\n".join(lines[:20])
+        return embed
 
     def _load_avatar(self, slot: int, size: int, busy: bool):
         if not PIL_AVAILABLE:
@@ -1692,7 +1734,7 @@ class MusicBot(commands.Bot):
                     discord.FFmpegPCMAudio(
                         stream,
                         before_options=before_opts,
-                        options="-vn -loglevel error",
+                        options=f"-vn -b:a {FFMPEG_AUDIO_BITRATE} -threads 1 -loglevel error",
                     ),
                     volume=state["volume"],
                 )
@@ -1713,6 +1755,7 @@ class MusicBot(commands.Bot):
                     return
                 vc.play(source, after=after)
                 state["skip_streak"] = 0
+                state["tracks_played"] = state.get("tracks_played", 0) + 1
                 self._start_panel_ticker(guild_id)
                 print(f"[PLAYING] {resolved_item['title']} [{resolved_item.get('source', '')}]", flush=True)
 
@@ -1731,6 +1774,7 @@ class MusicBot(commands.Bot):
                 asyncio.create_task(self.render_panel(guild_id, voice_channel=vc.channel, replace_old=True))
             except Exception as exc:
                 print(f"[PLAY ERROR] {exc}", flush=True)
+                state["errors_count"] = state.get("errors_count", 0) + 1
                 state["current"] = None
                 state["skip_streak"] = state.get("skip_streak", 0) + 1
                 if (
@@ -2224,6 +2268,13 @@ async def run_sudanship_hub():
             cur_txt = f"<#{cur_id}>" if cur_id else "Not configured"
             await ctx.reply(f"Use `!لوق ميوزك` to set this channel. Current: {cur_txt}")
 
+    @parent_bot.command(name="حالة")
+    @commands.has_permissions(administrator=True)
+    async def status_ar(ctx: commands.Context, *, arg: str = ""):
+        if not ctx.guild or arg.strip() not in ("", "ميوزك"):
+            return
+        await ctx.reply(embed=hub.build_health_embed(ctx.guild))
+
     @parent_bot.event
     async def on_ready():
         try:
@@ -2297,6 +2348,7 @@ async def run_sudanship_hub():
     async def _periodic_hub_sync():
         await asyncio.sleep(10)
         while True:
+            _prune_search_cache()
             for slot, child in children:
                 if child.is_ready() and not child.is_closed():
                     await hub.sync_bot_avatar(slot, child)
