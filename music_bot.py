@@ -77,20 +77,21 @@ def _is_song_item(item: dict, allow_long: bool = False) -> bool:
     return True
 
 
-def _run_sc_search(query: str, limit: int = 20, allow_long: bool = False):
+def _run_sc_search_fast(query: str, limit: int = 12, allow_long: bool = False):
     p = subprocess.run(
         [
             "yt-dlp",
             "--dump-single-json",
             "--flat-playlist",
             "--no-warnings",
+            "--skip-download",
             "--playlist-end",
             str(limit),
             f"scsearch{limit}:{query}",
         ],
         capture_output=True,
         text=True,
-        timeout=45,
+        timeout=18,
     )
     if p.returncode != 0 or not p.stdout.strip():
         return []
@@ -98,7 +99,9 @@ def _run_sc_search(query: str, limit: int = 20, allow_long: bool = False):
     results = []
     seen_urls = set()
     for item in data.get("entries") or []:
-        if not item or not _is_song_item(item, allow_long=allow_long):
+        if not item:
+            continue
+        if not _is_song_item(item, allow_long=allow_long):
             continue
         url = item.get("webpage_url") or item.get("url")
         if not url or url in seen_urls:
@@ -117,40 +120,23 @@ def _run_sc_search(query: str, limit: int = 20, allow_long: bool = False):
 
 
 def soundcloud_search(query: str):
-    q = query.strip()
-    is_quran = _is_quran_query(q)
-    variants = [q]
-    q_low = q.lower()
-
-    if is_quran:
-        variants.extend([f"{q} كامل", f"{q} mp3", f"quran {q}"])
-    elif any(k in q_low for k in ("سوداني", "sudan", "حقيبة", "تمبور")):
-        variants.append(f"{q} sudanese")
-    elif any(k in q_low for k in ("مصري", "مهرجان", "شعبي")):
-        variants.append(f"{q} egyptian")
-    elif any(k in q_low for k in ("سعودي", "شيلة", "جلسات")):
-        variants.append(f"{q} saudi")
-    else:
-        variants.append(f"{q} audio")
-
-    combined = []
-    seen = set()
-    last_err = None
-    for v in variants:
-        try:
-            items = _run_sc_search(v, limit=20, allow_long=is_quran)
-            for it in items:
+    q = " ".join((query or "").strip().split())
+    if not q:
+        return []
+    allow_long = _is_quran_query(q)
+    # بحث واحد سريع أولاً؛ وإذا كان قصيراً أو لم يعطِ نتائج كافية نجرّب صيغة واحدة إضافية فقط
+    items = _run_sc_search_fast(q, limit=15, allow_long=allow_long)
+    if len(items) < 4:
+        words = q.split()
+        fallback_q = " ".join(words[:3]) if len(words) > 3 else q
+        if fallback_q != q:
+            extra = _run_sc_search_fast(fallback_q, limit=12, allow_long=allow_long)
+            seen = {x["url"] for x in items}
+            for it in extra:
                 if it["url"] not in seen:
                     seen.add(it["url"])
-                    combined.append(it)
-            if len(combined) >= 15:
-                break
-        except Exception as exc:
-            last_err = exc
-
-    if not combined and last_err:
-        raise RuntimeError(str(last_err)[-500:])
-    return combined[:25]
+                    items.append(it)
+    return items[:25]
 
 
 def resolve_stream(url: str):
@@ -166,11 +152,11 @@ def resolve_stream(url: str):
         ],
         capture_output=True,
         text=True,
-        timeout=45,
+        timeout=18,
     )
     err = (p.stderr or "").strip()
     if "DRM protected" in err or p.returncode != 0 or not p.stdout.strip():
-        raise RuntimeError((err or "Could not resolve audio stream")[-500:])
+        raise RuntimeError((err or "Could not resolve audio stream")[-300:])
     return p.stdout.strip().splitlines()[0]
 
 
@@ -192,6 +178,7 @@ def new_state():
         "idle_task": None,
         "switching_track": False,
         "play_lock": None,
+        "play_generation": 0,
     }
 
 
@@ -222,7 +209,6 @@ class MusicBot(commands.Bot):
         guild = member.guild
         vc = guild.voice_client
 
-        # إذا تم سحب البوت نفسه إلى روم آخر: إسكات، ريست الحالة، وإنزال لوحة جديدة في الروم الجديد
         if self.user and member.id == self.user.id:
             if before.channel != after.channel and after.channel is not None:
                 await self._handle_bot_moved(guild.id, after.channel)
@@ -230,9 +216,7 @@ class MusicBot(commands.Bot):
                 await self.leave_guild(guild.id)
             return
 
-        if member.bot:
-            return
-        if not vc or not vc.is_connected() or not vc.channel:
+        if member.bot or not vc or not vc.is_connected() or not vc.channel:
             return
         channel = vc.channel
         if before.channel != channel and after.channel != channel:
@@ -247,6 +231,7 @@ class MusicBot(commands.Bot):
         guild = self.get_guild(guild_id)
         if not guild:
             return
+        state["play_generation"] += 1
         state["switching_track"] = True
         try:
             vc = guild.voice_client
@@ -257,7 +242,7 @@ class MusicBot(commands.Bot):
             await self.render_panel(
                 guild_id,
                 voice_channel=new_channel,
-                note="تم نقل البوت وإعادة ضبط المشغل في الروم الجديد",
+                note="تم نقل البوت وإعادة ضبط المشغل",
                 delete_old=True,
             )
             humans = [m for m in new_channel.members if not m.bot]
@@ -275,14 +260,14 @@ class MusicBot(commands.Bot):
             vc = guild.voice_client
             if not vc.is_connected() or not vc.channel or vc.channel.id != channel_id:
                 return
-            humans = [m for m in vc.channel.members if not m.bot]
-            if not humans:
+            if not [m for m in vc.channel.members if not m.bot]:
                 await self.leave_guild(guild_id)
         except asyncio.CancelledError:
             return
 
     async def leave_guild(self, guild_id: int):
         state = self._state(guild_id)
+        state["play_generation"] += 1
         state["switching_track"] = True
         try:
             task = state.get("idle_task")
@@ -310,7 +295,7 @@ class MusicBot(commands.Bot):
             if existing.channel != channel:
                 await existing.move_to(channel)
             return existing
-        return await channel.connect(timeout=25, reconnect=True)
+        return await channel.connect(timeout=20, reconnect=True)
 
     async def _delete_old_panel(self, state):
         old_msg = state.get("panel_message")
@@ -355,21 +340,6 @@ class MusicBot(commands.Bot):
             print(f"[PANEL SEND ERROR] ch={target_ch.id} err={exc}", flush=True)
             return None
 
-    async def play_tone(self, guild, channel):
-        vc = await self.connect_vc(guild, channel)
-        if vc.is_playing():
-            vc.stop()
-        src = discord.FFmpegPCMAudio(
-            "sine=frequency=440:duration=5",
-            before_options="-f lavfi",
-            options="-vn -loglevel warning",
-        )
-
-        def after(error):
-            print(f"[TONE DONE] err={error}", flush=True)
-
-        vc.play(src, after=after)
-
     async def summon(self, guild, channel, text_channel=None):
         vc = await self.connect_vc(guild, channel)
         state = self._state(guild.id)
@@ -379,8 +349,7 @@ class MusicBot(commands.Bot):
             note="متصل بالروم ومستعد للتشغيل",
             delete_old=True,
         )
-        humans = [m for m in channel.members if not m.bot]
-        if not humans:
+        if not [m for m in channel.members if not m.bot]:
             state["idle_task"] = asyncio.create_task(self._check_empty_after_delay(guild.id, channel.id))
         return vc
 
@@ -415,21 +384,28 @@ class MusicBot(commands.Bot):
         if not guild or not guild.voice_client:
             return
 
+        state["play_generation"] += 1
+        gen = state["play_generation"]
+
         async with state["play_lock"]:
+            if gen != state["play_generation"]:
+                return
             state["switching_track"] = True
             try:
                 vc = guild.voice_client
                 if vc and (vc.is_playing() or vc.is_paused()):
                     vc.stop()
-                    await asyncio.sleep(0.15)
 
                 state["current"] = item
                 stream = await asyncio.to_thread(resolve_stream, item["url"])
+                if gen != state["play_generation"]:
+                    return
+
                 source = discord.PCMVolumeTransformer(
                     discord.FFmpegPCMAudio(
                         stream,
-                        before_options="-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
-                        options="-vn -loglevel warning",
+                        before_options="-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 2",
+                        options="-vn -loglevel error",
                     ),
                     volume=state["volume"],
                 )
@@ -438,16 +414,17 @@ class MusicBot(commands.Bot):
                     if error:
                         print(f"[VOICE ERROR] {error}", flush=True)
                     st = self._state(guild_id)
-                    if st.get("switching_track"):
+                    if st.get("switching_track") or st.get("play_generation") != gen:
                         return
-                    asyncio.run_coroutine_threadsafe(self.on_track_finished(guild_id), self.loop)
+                    asyncio.run_coroutine_threadsafe(self.on_track_finished(guild_id, gen), self.loop)
 
                 vc = guild.voice_client
                 if not vc or not vc.is_connected():
                     return
                 vc.play(source, after=after)
                 print(f"[PLAYING] {item['title']}", flush=True)
-                await self.render_panel(guild_id, voice_channel=vc.channel, delete_old=True)
+                # تحديث فوري في الخلفية حتى لا يؤخر بدء الصوت
+                asyncio.create_task(self.render_panel(guild_id, voice_channel=vc.channel, delete_old=True))
             except Exception as exc:
                 err_msg = str(exc)
                 if "DRM protected" in err_msg:
@@ -455,13 +432,16 @@ class MusicBot(commands.Bot):
                 else:
                     print(f"[PLAY ERROR] {exc}", flush=True)
                 state["current"] = None
-                if not from_queue_select:
-                    asyncio.create_task(self.on_track_finished(guild_id))
+                if not from_queue_select and gen == state["play_generation"]:
+                    asyncio.create_task(self.on_track_finished(guild_id, gen))
             finally:
-                state["switching_track"] = False
+                if gen == state["play_generation"]:
+                    state["switching_track"] = False
 
-    async def on_track_finished(self, guild_id: int):
+    async def on_track_finished(self, guild_id: int, expected_gen: int | None = None):
         state = self._state(guild_id)
+        if expected_gen is not None and state.get("play_generation") != expected_gen:
+            return
         guild = self.get_guild(guild_id)
         if not guild or not guild.voice_client or not guild.voice_client.is_connected():
             return
@@ -531,8 +511,8 @@ class SearchModal(discord.ui.Modal):
         self.bot = bot
         self.guild_id = guild_id
         self.query = discord.ui.InputText(
-            label="اسم الأغنية أو الفنان أو القرآن",
-            placeholder="مثال: قرآن، سولجا، عربي، سوداني، سعودي، مصري",
+            label="أغنية، شطر، فنان، أو قرآن",
+            placeholder="مثال: طب لي يا لؤي، تفاف، قرآن",
         )
         self.add_item(self.query)
 
@@ -548,14 +528,11 @@ class SearchModal(discord.ui.Modal):
             )
             text = "\n".join(
                 f"{i + 1}. {x['title']} — {x['uploader']}"
-                for i, x in enumerate(results[:10])
+                for i, x in enumerate(results[:8])
             )
-            await interaction.followup.send(
-                "تم استبدال قائمة الانتظار بنتائج البحث الجديد:\n" + text,
-                ephemeral=True,
-            )
+            await interaction.followup.send("تم تحديث القائمة:\n" + text, ephemeral=True)
         except Exception as exc:
-            await interaction.followup.send(f"فشل البحث أو التشغيل: `{exc}`", ephemeral=True)
+            await interaction.followup.send(f"تعذر البحث: `{exc}`", ephemeral=True)
 
 
 class QueueSelect(discord.ui.Select):
@@ -569,7 +546,7 @@ class QueueSelect(discord.ui.Select):
             desc = (item.get("uploader") or "غير معروف")[:100]
             options.append(discord.SelectOption(label=label, description=desc, value=str(idx)))
         super().__init__(
-            placeholder="اختر أغنية أو تلاوة من قائمة الانتظار",
+            placeholder="اختر أغنية أو تلاوة للتشغيل الفوري",
             min_values=1,
             max_values=1,
             options=options,
@@ -580,7 +557,7 @@ class QueueSelect(discord.ui.Select):
         idx = int(self.values[0])
         state = self.bot._state(guild_id)
         if idx < 0 or idx >= len(state["queue"]):
-            await interaction.response.send_message("القائمة تغيرت، افتح قائمة الانتظار مرة ثانية.", ephemeral=True)
+            await interaction.response.send_message("القائمة تغيرت، افتحها مرة ثانية.", ephemeral=True)
             return
         chosen = state["queue"].pop(idx)
         await interaction.response.defer(ephemeral=True)
@@ -612,9 +589,9 @@ class PlayerView(discord.ui.View):
         vc = interaction.guild.voice_client if interaction.guild else None
         if vc and (vc.is_playing() or vc.is_paused()):
             vc.stop()
-            await interaction.response.send_message("تم تخطي الأغنية.", ephemeral=True)
+            await interaction.response.send_message("تم التخطي.", ephemeral=True)
         else:
-            await interaction.response.send_message("ما في أغنية شغالة.", ephemeral=True)
+            await interaction.response.send_message("ما في تشغيل حالي.", ephemeral=True)
 
     @discord.ui.button(label="إيقاف مؤقت", style=discord.ButtonStyle.secondary, row=0, custom_id="player:pause")
     async def pause(self, button, interaction):
@@ -676,14 +653,13 @@ class PlayerView(discord.ui.View):
             if item.get("thumbnail"):
                 embed.set_image(url=item["thumbnail"])
                 break
-        view = QueueSelectView(self.bot, gid, items)
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        await interaction.response.send_message(embed=embed, view=QueueSelectView(self.bot, gid, items), ephemeral=True)
 
     @discord.ui.button(label="خروج", style=discord.ButtonStyle.secondary, row=2, custom_id="player:leave")
     async def leave(self, button, interaction):
         gid = self._gid(interaction)
         await self.bot.leave_guild(gid)
-        await interaction.response.send_message("خرج بوت الموسيقى من الروم.", ephemeral=True)
+        await interaction.response.send_message("خرج البوت من الروم.", ephemeral=True)
 
     @discord.ui.button(label="تحديث اللوحة", style=discord.ButtonStyle.secondary, row=2, custom_id="player:refresh")
     async def refresh(self, button, interaction):
