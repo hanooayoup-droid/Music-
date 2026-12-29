@@ -69,6 +69,13 @@ PODCAST_KEYWORDS = (
     "لقاء",
 )
 
+DIRECT_AUDIO_EXTS = (".mp3", ".ogg", ".wav", ".m3u8", ".aac", ".flac", ".opus")
+ALLOWED_SEARCH_ENGINES = tuple(
+    x.strip().lower()
+    for x in (os.getenv("MUSIC_SEARCH_ENGINES") or "yt,sc,bc").split(",")
+    if x.strip()
+) or ("yt", "sc", "bc")
+
 MIN_DURATION_SEC = 120
 MAX_DURATION_SEC = 3600
 
@@ -259,6 +266,19 @@ def load_opus():
     return False
 
 
+def _is_url(text: str) -> bool:
+    s = (text or "").strip().lower()
+    return s.startswith("http://") or s.startswith("https://")
+
+
+def _is_direct_audio_url(text: str) -> bool:
+    s = (text or "").strip()
+    if not _is_url(s):
+        return False
+    path = urllib.parse.urlparse(s).path.lower()
+    return any(path.endswith(ext) for ext in DIRECT_AUDIO_EXTS)
+
+
 def _is_quran_query(text: str) -> bool:
     low = (text or "").lower()
     return any(k in low for k in QURAN_KEYWORDS)
@@ -267,6 +287,18 @@ def _is_quran_query(text: str) -> bool:
 def _is_podcast_query(text: str) -> bool:
     low = (text or "").lower()
     return any(k in low for k in PODCAST_KEYWORDS)
+
+
+def _clean_fallback_query(title: str, uploader: str = "") -> str:
+    txt = f"{title} {uploader}".strip()
+    txt = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", txt)
+    txt = re.sub(
+        r"\b(official|video|audio|lyrics|hd|4k|remix|prod\.?|ft\.?|feat\.?)\b",
+        " ",
+        txt,
+        flags=re.I,
+    )
+    return " ".join(txt.split())[:80]
 
 
 def _extract_spotify_query(text: str) -> str | None:
@@ -300,6 +332,41 @@ def _extract_spotify_query(text: str) -> str | None:
     return None
 
 
+def _extract_url_metadata(url: str) -> dict | None:
+    try:
+        p = subprocess.run(
+            [
+                "yt-dlp",
+                "--dump-single-json",
+                "--no-playlist",
+                "--no-warnings",
+                "--skip-download",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except Exception:
+        return None
+    if p.returncode != 0 or not p.stdout.strip():
+        return None
+    try:
+        data = json.loads(p.stdout)
+    except Exception:
+        return None
+    thumbs = data.get("thumbnails") or []
+    thumb = data.get("thumbnail") or (thumbs[-1].get("url") if thumbs else None)
+    return {
+        "title": (data.get("title") or "Untitled").strip(),
+        "url": data.get("webpage_url") or url,
+        "thumbnail": thumb,
+        "duration": data.get("duration"),
+        "uploader": (data.get("uploader") or data.get("channel") or "Unknown artist").strip(),
+        "source": "url",
+    }
+
+
 def _is_valid_media_item(item: dict, allow_quran: bool = False, allow_podcast: bool = False) -> bool:
     url = (item.get("webpage_url") or item.get("url") or "").lower()
     if not url or any(p in url for p in BLOCKED_URL_PARTS):
@@ -328,7 +395,15 @@ def _run_search_engine(
     allow_quran: bool = False,
     allow_podcast: bool = False,
 ) -> list[dict]:
-    prefix = "ytsearch" if engine == "yt" else "scsearch"
+    engine_map = {
+        "yt": ("ytsearch", "yt"),
+        "sc": ("scsearch", "sc"),
+        "bc": ("bcsearch", "bc"),
+    }
+    if engine not in engine_map:
+        return []
+    prefix, tag = engine_map[engine]
+
     try:
         p = subprocess.run(
             [
@@ -353,6 +428,7 @@ def _run_search_engine(
         data = json.loads(p.stdout)
     except Exception:
         return []
+
     results = []
     seen_urls = set()
     for item in data.get("entries") or []:
@@ -373,39 +449,61 @@ def _run_search_engine(
             "thumbnail": thumb,
             "duration": item.get("duration"),
             "uploader": (item.get("uploader") or item.get("channel") or "Unknown artist").strip(),
-            "source": engine,
+            "source": tag,
         })
     return results
 
 
-def media_search(query: str, preferred_engine: str = "sc") -> list[dict]:
+def media_search(query: str, preferred_engine: str | None = None) -> list[dict]:
     raw = " ".join((query or "").strip().split())
     if not raw:
         return []
 
+    if _is_direct_audio_url(raw):
+        name = os.path.basename(urllib.parse.urlparse(raw).path) or "Direct Stream"
+        return [{
+            "title": name,
+            "url": raw,
+            "thumbnail": None,
+            "duration": None,
+            "uploader": "Direct Link",
+            "source": "direct",
+        }]
+
     spotify_q = _extract_spotify_query(raw)
+    if _is_url(raw) and not spotify_q:
+        meta = _extract_url_metadata(raw)
+        if meta:
+            return [meta]
+        raw = urllib.parse.unquote(urllib.parse.urlparse(raw).path).replace("-", " ").replace("_", " ").strip()
+
     q = spotify_q or raw
     allow_quran = _is_quran_query(q)
     allow_podcast = _is_podcast_query(q)
 
-    cache_key = f"{preferred_engine}|{q.lower()}|q={allow_quran}|p={allow_podcast}"
+    base_order = list(ALLOWED_SEARCH_ENGINES)
+    if preferred_engine:
+        order = [preferred_engine] + [e for e in base_order if e != preferred_engine]
+    else:
+        order = base_order
+
+    cache_key = f"{','.join(order)}|{q.lower()}|q={allow_quran}|p={allow_podcast}"
     cached = SEARCH_CACHE.get(cache_key)
     if cached and (time.monotonic() - cached[0]) < SEARCH_CACHE_TTL:
         return [dict(x) for x in cached[1]]
 
-    primary = _run_search_engine(preferred_engine, q, limit=16, allow_quran=allow_quran, allow_podcast=allow_podcast)
-    items = list(primary)
-
-    if len(items) < 6:
-        fallback_engine = "yt" if preferred_engine == "sc" else "sc"
-        seen = {x["url"] for x in items}
-        extra = _run_search_engine(
-            fallback_engine, q, limit=12, allow_quran=allow_quran, allow_podcast=allow_podcast
+    items: list[dict] = []
+    seen_urls: set[str] = set()
+    for eng in order:
+        batch = _run_search_engine(
+            eng, q, limit=14, allow_quran=allow_quran, allow_podcast=allow_podcast
         )
-        for it in extra:
-            if it["url"] not in seen:
-                seen.add(it["url"])
+        for it in batch:
+            if it["url"] not in seen_urls:
+                seen_urls.add(it["url"])
                 items.append(it)
+        if len(items) >= 12:
+            break
 
     final_items = items[:25]
     if final_items:
@@ -414,6 +512,8 @@ def media_search(query: str, preferred_engine: str = "sc") -> list[dict]:
 
 
 def resolve_stream(url: str) -> str:
+    if _is_direct_audio_url(url):
+        return url
     try:
         p = subprocess.run(
             [
@@ -694,7 +794,9 @@ def build_queue_embed(items: list[dict], title: str = "sudanship | MusicBot") ->
     lines = []
     for i, it in enumerate(items[:10]):
         dur = fmt_time(it.get("duration")) if it.get("duration") else "LIVE"
-        lines.append(f"**{i + 1}.** {it['title']} — *{it.get('uploader', 'غير معروف')}* (`{dur}`)")
+        src = (it.get("source") or "").upper()
+        tag = f" [{src}]" if src else ""
+        lines.append(f"**{i + 1}.** {it['title']} — *{it.get('uploader', 'غير معروف')}* (`{dur}`){tag}")
     embed.description = "\n".join(lines) if lines else "القائمة فارغة."
     thumb = first.get("thumbnail")
     if thumb:
@@ -743,7 +845,7 @@ class MusicHubManager:
         bot_user_id: int,
         summon_fn: Callable[[discord.Guild, discord.VoiceChannel, discord.abc.Messageable | None], Awaitable[None]],
         return_fn: Callable[[discord.Guild, discord.VoiceChannel], Awaitable[None]],
-        leave_fn: Callable[[discord.Guild], Awaitable[None]],
+        leave_fn: Callable[[int], Awaitable[None]],
         avatar_url: str | None = None,
         guild_id: int | None = None,
         bot_ref: commands.Bot | None = None,
@@ -1352,6 +1454,9 @@ class MusicBot(commands.Bot):
 
     async def _resolve_with_fallback(self, item: dict) -> tuple[dict, str]:
         loop = asyncio.get_running_loop()
+        if _is_direct_audio_url(item.get("url", "")):
+            return item, item["url"]
+
         try:
             stream = await loop.run_in_executor(SEARCH_EXECUTOR, resolve_stream, item["url"])
             return item, stream
@@ -1362,25 +1467,35 @@ class MusicBot(commands.Bot):
             else:
                 print(f"[RESOLVE RETRY] {item['title']} | {err_msg}", flush=True)
 
-            alt_query = f"{item.get('title', '')} {item.get('uploader', '')}".strip()
+            alt_query = _clean_fallback_query(item.get("title", ""), item.get("uploader", ""))
             if not alt_query:
                 raise
-            alt_items = await loop.run_in_executor(
-                SEARCH_EXECUTOR,
-                lambda: media_search(alt_query, preferred_engine="yt"),
-            )
-            for cand in alt_items[:4]:
-                if cand.get("url") == item.get("url"):
-                    continue
-                try:
-                    stream = await loop.run_in_executor(SEARCH_EXECUTOR, resolve_stream, cand["url"])
-                    merged = dict(item)
-                    merged["url"] = cand["url"]
-                    merged["thumbnail"] = item.get("thumbnail") or cand.get("thumbnail")
-                    merged["duration"] = item.get("duration") or cand.get("duration")
-                    return merged, stream
-                except Exception:
-                    continue
+
+            cur_src = item.get("source")
+            alt_order = [e for e in ALLOWED_SEARCH_ENGINES if e != cur_src]
+            if not alt_order:
+                alt_order = [e for e in ("yt", "sc", "bc") if e != cur_src]
+
+            for eng in alt_order:
+                alt_items = await loop.run_in_executor(
+                    SEARCH_EXECUTOR,
+                    lambda e=eng: media_search(alt_query, preferred_engine=e),
+                )
+                for cand in alt_items[:5]:
+                    if cand.get("url") == item.get("url"):
+                        continue
+                    try:
+                        stream = await loop.run_in_executor(
+                            SEARCH_EXECUTOR, resolve_stream, cand["url"]
+                        )
+                        merged = dict(item)
+                        merged["url"] = cand["url"]
+                        merged["source"] = cand.get("source", eng)
+                        merged["thumbnail"] = item.get("thumbnail") or cand.get("thumbnail")
+                        merged["duration"] = item.get("duration") or cand.get("duration")
+                        return merged, stream
+                    except Exception:
+                        continue
             raise
 
     async def play_item(
@@ -1475,7 +1590,7 @@ class MusicBot(commands.Bot):
                 vc.play(source, after=after)
                 state["skip_streak"] = 0
                 self._start_panel_ticker(guild_id)
-                print(f"[PLAYING] {resolved_item['title']}", flush=True)
+                print(f"[PLAYING] {resolved_item['title']} [{resolved_item.get('source', '')}]", flush=True)
                 asyncio.create_task(self.render_panel(guild_id, voice_channel=vc.channel, replace_old=True))
             except Exception as exc:
                 print(f"[PLAY ERROR] {exc}", flush=True)
@@ -1519,7 +1634,7 @@ class MusicBot(commands.Bot):
                     loop = asyncio.get_running_loop()
                     async with SEARCH_SEMAPHORE:
                         extra = await loop.run_in_executor(
-                            SEARCH_EXECUTOR, lambda: media_search(q, preferred_engine="sc")
+                            SEARCH_EXECUTOR, lambda: media_search(q)
                         )
                     if extra:
                         await self.play_item(guild_id, random.choice(extra[:8]))
@@ -1538,10 +1653,10 @@ class MusicBot(commands.Bot):
         loop = asyncio.get_running_loop()
         async with SEARCH_SEMAPHORE:
             results = await loop.run_in_executor(
-                SEARCH_EXECUTOR, lambda: media_search(query, preferred_engine="sc")
+                SEARCH_EXECUTOR, lambda: media_search(query)
             )
         if not results:
-            raise RuntimeError("لم أجد نتائج مناسبة ضمن المدة المطلوبة (2 د إلى 60 د).")
+            raise RuntimeError("لم أجد نتائج مناسبة لهذا الاسم أو الرابط.")
         state = self._state(guild_id)
         state["queue"] = list(results)
         state["skip_streak"] = 0
