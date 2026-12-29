@@ -2,7 +2,10 @@ import asyncio
 import ctypes.util
 import importlib.util
 import json
+import re
 import subprocess
+import urllib.parse
+import urllib.request
 import discord
 from discord.ext import commands
 
@@ -61,6 +64,36 @@ def _is_quran_query(text: str) -> bool:
     return any(k in low for k in QURAN_KEYWORDS)
 
 
+def _extract_spotify_query(text: str) -> str | None:
+    s = (text or "").strip()
+    if "open.spotify.com" not in s and not s.startswith("spotify:"):
+        return None
+
+    # محاولة قراءة العنوان من oEmbed الخاص بـ Spotify بدون مفاتيح
+    normalized = s
+    if s.startswith("spotify:"):
+        parts = s.split(":")
+        if len(parts) >= 3:
+            normalized = f"https://open.spotify.com/{parts[1]}/{parts[2]}"
+    try:
+        oembed_url = "https://open.spotify.com/oembed?url=" + urllib.parse.quote(normalized, safe="")
+        req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            title = (data.get("title") or "").strip()
+            if title:
+                title = re.sub(r"\s*[-|–]\s*song and lyrics by.*$", "", title, flags=re.I)
+                return title.strip()
+    except Exception:
+        pass
+
+    # fallback من مسار الرابط
+    m = re.search(r"open\.spotify\.com/(?:intl-[a-z-]+/)?(track|episode|album|playlist)/([A-Za-z0-9]+)", normalized)
+    if m:
+        return f"{m.group(1)} {m.group(2)}"
+    return None
+
+
 def _is_song_item(item: dict, allow_long: bool = False) -> bool:
     url = (item.get("webpage_url") or item.get("url") or "").lower()
     if not url or any(p in url for p in BLOCKED_URL_PARTS):
@@ -77,7 +110,7 @@ def _is_song_item(item: dict, allow_long: bool = False) -> bool:
     return True
 
 
-def _run_sc_search_fast(query: str, limit: int = 12, allow_long: bool = False):
+def _run_sc_search_fast(query: str, limit: int = 16, allow_long: bool = False):
     p = subprocess.run(
         [
             "yt-dlp",
@@ -120,22 +153,35 @@ def _run_sc_search_fast(query: str, limit: int = 12, allow_long: bool = False):
 
 
 def soundcloud_search(query: str):
-    q = " ".join((query or "").strip().split())
-    if not q:
+    raw = " ".join((query or "").strip().split())
+    if not raw:
         return []
+
+    spotify_q = _extract_spotify_query(raw)
+    q = spotify_q or raw
     allow_long = _is_quran_query(q)
-    # بحث واحد سريع أولاً؛ وإذا كان قصيراً أو لم يعطِ نتائج كافية نجرّب صيغة واحدة إضافية فقط
-    items = _run_sc_search_fast(q, limit=15, allow_long=allow_long)
-    if len(items) < 4:
+
+    items = _run_sc_search_fast(q, limit=18, allow_long=allow_long)
+    if len(items) < 6:
+        seen = {x["url"] for x in items}
+        candidates = []
         words = q.split()
-        fallback_q = " ".join(words[:3]) if len(words) > 3 else q
-        if fallback_q != q:
-            extra = _run_sc_search_fast(fallback_q, limit=12, allow_long=allow_long)
-            seen = {x["url"] for x in items}
+        if len(words) > 3:
+            candidates.append(" ".join(words[:3]))
+        if not allow_long:
+            candidates.append(f"{q} audio")
+        else:
+            candidates.append(f"{q} mp3")
+        for cand in candidates:
+            if cand == q:
+                continue
+            extra = _run_sc_search_fast(cand, limit=14, allow_long=allow_long)
             for it in extra:
                 if it["url"] not in seen:
                     seen.add(it["url"])
                     items.append(it)
+            if len(items) >= 12:
+                break
     return items[:25]
 
 
@@ -179,6 +225,7 @@ def new_state():
         "switching_track": False,
         "play_lock": None,
         "play_generation": 0,
+        "skip_streak": 0,
     }
 
 
@@ -245,8 +292,7 @@ class MusicBot(commands.Bot):
                 note="تم نقل البوت وإعادة ضبط المشغل",
                 delete_old=True,
             )
-            humans = [m for m in new_channel.members if not m.bot]
-            if not humans:
+            if not [m for m in new_channel.members if not m.bot]:
                 state["idle_task"] = asyncio.create_task(self._check_empty_after_delay(guild_id, new_channel.id))
         finally:
             state["switching_track"] = False
@@ -276,6 +322,7 @@ class MusicBot(commands.Bot):
             state["idle_task"] = None
             state["queue"].clear()
             state["current"] = None
+            state["skip_streak"] = 0
             await self._delete_old_panel(state)
             guild = self.get_guild(guild_id)
             if guild and guild.voice_client:
@@ -285,6 +332,7 @@ class MusicBot(commands.Bot):
                 await vc.disconnect(force=True)
         finally:
             state["switching_track"] = False
+            state["play_lock"] = asyncio.Lock()
 
     async def connect_vc(self, guild, channel):
         load_opus()
@@ -295,6 +343,11 @@ class MusicBot(commands.Bot):
             if existing.channel != channel:
                 await existing.move_to(channel)
             return existing
+        if existing:
+            try:
+                await existing.disconnect(force=True)
+            except Exception:
+                pass
         return await channel.connect(timeout=20, reconnect=True)
 
     async def _delete_old_panel(self, state):
@@ -341,8 +394,10 @@ class MusicBot(commands.Bot):
             return None
 
     async def summon(self, guild, channel, text_channel=None):
-        vc = await self.connect_vc(guild, channel)
         state = self._state(guild.id)
+        state["switching_track"] = False
+        state["play_lock"] = asyncio.Lock()
+        vc = await self.connect_vc(guild, channel)
         await self.render_panel(
             guild.id,
             voice_channel=channel,
@@ -381,7 +436,7 @@ class MusicBot(commands.Bot):
     async def play_item(self, guild_id: int, item: dict, from_queue_select: bool = False):
         state = self._state(guild_id)
         guild = self.get_guild(guild_id)
-        if not guild or not guild.voice_client:
+        if not guild:
             return
 
         state["play_generation"] += 1
@@ -393,6 +448,14 @@ class MusicBot(commands.Bot):
             state["switching_track"] = True
             try:
                 vc = guild.voice_client
+                if not vc or not vc.is_connected():
+                    ch_id = state.get("panel_voice_channel_id")
+                    ch = guild.get_channel(ch_id) if ch_id else None
+                    if ch:
+                        vc = await self.connect_vc(guild, ch)
+                    else:
+                        return
+
                 if vc and (vc.is_playing() or vc.is_paused()):
                     vc.stop()
 
@@ -422,8 +485,8 @@ class MusicBot(commands.Bot):
                 if not vc or not vc.is_connected():
                     return
                 vc.play(source, after=after)
+                state["skip_streak"] = 0
                 print(f"[PLAYING] {item['title']}", flush=True)
-                # تحديث فوري في الخلفية حتى لا يؤخر بدء الصوت
                 asyncio.create_task(self.render_panel(guild_id, voice_channel=vc.channel, delete_old=True))
             except Exception as exc:
                 err_msg = str(exc)
@@ -432,7 +495,8 @@ class MusicBot(commands.Bot):
                 else:
                     print(f"[PLAY ERROR] {exc}", flush=True)
                 state["current"] = None
-                if not from_queue_select and gen == state["play_generation"]:
+                state["skip_streak"] = state.get("skip_streak", 0) + 1
+                if not from_queue_select and gen == state["play_generation"] and state["skip_streak"] <= 6:
                     asyncio.create_task(self.on_track_finished(guild_id, gen))
             finally:
                 if gen == state["play_generation"]:
@@ -453,6 +517,7 @@ class MusicBot(commands.Bot):
             await self.play_item(guild_id, next_item)
             return
         state["current"] = None
+        state["skip_streak"] = 0
         await self.render_panel(
             guild_id,
             voice_channel=guild.voice_client.channel,
@@ -466,15 +531,20 @@ class MusicBot(commands.Bot):
             raise RuntimeError("لم أجد نتائج مناسبة في SoundCloud.")
         state = self._state(guild_id)
         state["queue"] = list(results)
+        state["skip_streak"] = 0
         if voice_channel is not None:
             state["panel_voice_channel_id"] = voice_channel.id
 
         guild = self.get_guild(guild_id)
-        if guild and guild.voice_client and guild.voice_client.is_connected():
-            first_item = state["queue"].pop(0)
-            await self.play_item(guild_id, first_item)
-        else:
-            await self.render_panel(guild_id, voice_channel=voice_channel, delete_old=True)
+        if guild:
+            vc = guild.voice_client
+            if (not vc or not vc.is_connected()) and voice_channel:
+                vc = await self.connect_vc(guild, voice_channel)
+            if vc and vc.is_connected():
+                first_item = state["queue"].pop(0)
+                await self.play_item(guild_id, first_item)
+                return results
+        await self.render_panel(guild_id, voice_channel=voice_channel, delete_old=True)
         return results
 
 
@@ -511,8 +581,8 @@ class SearchModal(discord.ui.Modal):
         self.bot = bot
         self.guild_id = guild_id
         self.query = discord.ui.InputText(
-            label="أغنية، شطر، فنان، أو قرآن",
-            placeholder="مثال: طب لي يا لؤي، تفاف، قرآن",
+            label="اسم الأغنية أو الفنان أو رابط Spotify",
+            placeholder="",
         )
         self.add_item(self.query)
 
