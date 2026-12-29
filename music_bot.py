@@ -404,7 +404,6 @@ def build_player_card_bytes(state: dict) -> bytes | None:
     requester_avatar = state.get("requester_avatar_bytes")
     thumb_bytes = state.get("current_thumb_bytes")
 
-    # صورة الغلاف الكاملة كخلفية للكارد (بدون قص مربع)
     if thumb_bytes:
         try:
             bg_img = Image.open(io.BytesIO(thumb_bytes)).convert("RGBA")
@@ -417,7 +416,6 @@ def build_player_card_bytes(state: dict) -> bytes | None:
     else:
         canvas = base_card.copy()
 
-    # دمج قالب الكارد الأصلي (Playing / sdnship | music / أزراره) فوق الخلفية الكاملة
     if card_path:
         card_tint = base_card.copy()
         card_tint.putalpha(135)
@@ -425,7 +423,6 @@ def build_player_card_bytes(state: dict) -> bytes | None:
 
     draw = ImageDraw.Draw(canvas)
 
-    # بروفايل العضو المستدعي أعلى اليسار
     av_size = max(36, int(h * 0.12))
     av_x = int(w * 0.032)
     av_y = int(h * 0.085)
@@ -443,11 +440,9 @@ def build_player_card_bytes(state: dict) -> bytes | None:
     font_sub = _load_font(max(16, int(h * 0.062)))
     font_small = _load_font(max(15, int(h * 0.056)))
 
-    # Playing by @العضو (يدعم الأسماء المزخرفة)
     req_x = av_x + av_size + 12
     draw.text((req_x, av_y + 6), f"Playing by @{requester_name}", fill=(255, 250, 245, 255), font=font_small)
 
-    # عنوان المادة والفنان (يدعم الأسماء المزخرفة)
     title_txt = (item.get("title") or "No track playing")[:48]
     artist_txt = (item.get("uploader") or "")[:40]
     text_right_x = int(w * 0.965)
@@ -461,11 +456,9 @@ def build_player_card_bytes(state: dict) -> bytes | None:
         sub_w = sub_bbox[2] - sub_bbox[0]
         draw.text((max(int(w * 0.04), text_right_x - sub_w), int(h * 0.49)), artist_txt, fill=(238, 224, 210, 240), font=font_sub)
 
-    # نسبة الصوت بجانب علامة الصوت
     vol_pct = int(round(state.get("volume", 0.5) * 100))
     draw.text((int(w * 0.915), int(h * 0.655)), f"{vol_pct}%", fill=(255, 250, 245, 255), font=font_small)
 
-    # حساب الوقت والشريط وتحديث الدقائق تحت الشريط
     duration = int(item.get("duration") or 0)
     elapsed = 0
     if state.get("current"):
@@ -571,7 +564,7 @@ class MusicHubManager:
             ACTIVE_HUBS_BY_GUILD[guild_id] = self
 
     async def sync_bot_avatar(self, slot: int, bot: commands.Bot):
-        if bot.user is None:
+        if bot.user is None or bot.is_closed():
             return
         avatar_url = bot.user.display_avatar.with_format("png").with_size(256).url
         st = self.slots[slot]
@@ -720,10 +713,13 @@ class MusicHubManager:
                     pass
                 self.panel_message = None
 
-            if file is not None:
-                self.panel_message = await target.send(embed=embed, file=file, view=HubSummonView(self))
-            else:
-                self.panel_message = await target.send(embed=embed, view=HubSummonView(self))
+            try:
+                if file is not None:
+                    self.panel_message = await target.send(embed=embed, file=file, view=HubSummonView(self))
+                else:
+                    self.panel_message = await target.send(embed=embed, view=HubSummonView(self))
+            except Exception as exc:
+                print(f"[HUB PANEL ERROR] {exc}", flush=True)
 
     async def handle_summon_interaction(self, interaction: discord.Interaction):
         try:
@@ -1479,6 +1475,30 @@ class PlayerView(discord.ui.View):
         await interaction.followup.send("تم تحديث اللوحة.", ephemeral=True)
 
 
+async def _start_bot_with_retry(bot: commands.Bot, token: str, label: str, delay: float = 0.0):
+    if delay > 0:
+        await asyncio.sleep(delay)
+    backoff = 5.0
+    while True:
+        try:
+            await bot.start(token)
+            return
+        except asyncio.CancelledError:
+            return
+        except discord.LoginFailure as exc:
+            print(f"[LOGIN FAILED] {label}: {exc}", flush=True)
+            return
+        except Exception as exc:
+            print(f"[BOT RECONNECT] {label}: {exc} | retry in {backoff}s", flush=True)
+            try:
+                if not bot.is_closed():
+                    await bot.close()
+            except Exception:
+                pass
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 1.5, 60.0)
+
+
 async def run_sudanship_hub():
     parent_token = (os.getenv("PARENT_TOKEN") or "").strip()
     if not parent_token:
@@ -1516,35 +1536,34 @@ async def run_sudanship_hub():
             ACTIVE_HUBS_BY_GUILD[g.id] = hub
         print(f"[HUB READY] {parent_bot.user} | slots={len(child_entries)}", flush=True)
 
-    children: list[MusicBot] = []
+    children: list[tuple[int, MusicBot]] = []
     tasks: list[asyncio.Task] = []
 
-    for slot, token in child_entries:
+    tasks.append(asyncio.create_task(_start_bot_with_retry(parent_bot, parent_token, "PARENT", delay=0.0)))
+
+    for idx, (slot, token) in enumerate(child_entries, start=1):
         child = MusicBot(intents=intents, hub=hub, slot=slot)
         child.parent_bot = parent_bot
-        children.append(child)
-        tasks.append(asyncio.create_task(child.start(token)))
-
-    tasks.append(asyncio.create_task(parent_bot.start(parent_token)))
+        children.append((slot, child))
+        tasks.append(
+            asyncio.create_task(
+                _start_bot_with_retry(child, token, f"CHILD_{slot}", delay=idx * 1.2)
+            )
+        )
 
     async def _periodic_hub_sync():
-        await asyncio.sleep(8)
-        for slot, child in zip([s for s, _ in child_entries], children):
-            if child.is_ready():
-                await hub.sync_bot_avatar(slot, child)
-        if hub.panel_channel is not None:
-            await hub.refresh_panel()
+        await asyncio.sleep(10)
+        while True:
+            for slot, child in children:
+                if child.is_ready() and not child.is_closed():
+                    await hub.sync_bot_avatar(slot, child)
+            if hub.panel_channel is not None and parent_bot.is_ready() and not parent_bot.is_closed():
+                await hub.refresh_panel()
+            await asyncio.sleep(300)
 
     tasks.append(asyncio.create_task(_periodic_hub_sync()))
 
-    try:
-        await asyncio.gather(*tasks)
-    finally:
-        for child in children:
-            if not child.is_closed():
-                await child.close()
-        if not parent_bot.is_closed():
-            await parent_bot.close()
+    await asyncio.gather(*tasks, return_exceptions=True)
 
 
 if __name__ == "__main__":
