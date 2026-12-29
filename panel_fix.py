@@ -1,6 +1,8 @@
 import asyncio
 import io
+import unicodedata
 import discord
+import music_bot as _mb
 from music_bot import MusicBot, PlayerView, build_player_card_bytes
 
 REFRESH_SECONDS = 60
@@ -84,3 +86,6 @@ def start_panel_ticker(self, guild_id):
 
 MusicBot.render_panel = render_panel
 MusicBot._start_panel_ticker = start_panel_ticker
+
+_orig_sanitize = _mb._sanitize_for_canvas
+_mb._sanitize_for_canvas = lambda text: _orig_sanitize(unicodedata.normalize("NFKC", text or ""))
