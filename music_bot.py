@@ -74,6 +74,9 @@ SEARCH_SEMAPHORE = asyncio.Semaphore(max(1, SEARCH_CONCURRENCY))
 SEARCH_CACHE: dict[str, tuple[float, list[dict]]] = {}
 SEARCH_CACHE_TTL = 300.0
 
+IMAGE_CACHE: dict[str, bytes] = {}
+FONT_CACHE: dict[tuple[str, int], object] = {}
+
 PANEL_BANNER_URL = os.getenv("PANEL_BANNER_URL", "").strip()
 HUB_BANNER_PATH = os.getenv("HUB_BANNER_PATH", "assets/hub_banner.jpg").strip()
 HUB_AVATARS_DIR = os.getenv("HUB_AVATARS_DIR", "assets/avatars").strip()
@@ -178,7 +181,7 @@ def _extract_spotify_query(text: str) -> str | None:
     try:
         oembed_url = "https://open.spotify.com/oembed?url=" + urllib.parse.quote(normalized, safe="")
         req = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=7) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             title = (data.get("title") or "").strip()
             if title:
@@ -236,7 +239,7 @@ def _run_sc_search_fast(
         ],
         capture_output=True,
         text=True,
-        timeout=16,
+        timeout=14,
     )
     if p.returncode != 0 or not p.stdout.strip():
         return []
@@ -328,7 +331,7 @@ def resolve_stream(url: str):
         ],
         capture_output=True,
         text=True,
-        timeout=16,
+        timeout=14,
     )
     err = (p.stderr or "").strip()
     if "DRM protected" in err or p.returncode != 0 or not p.stdout.strip():
@@ -351,13 +354,20 @@ def fmt_time(seconds):
 def _download_bytes(url: str) -> bytes | None:
     if not url:
         return None
+    if url in IMAGE_CACHE:
+        return IMAGE_CACHE[url]
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=7) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = resp.read()
-            return data if data else None
+            if data:
+                if len(IMAGE_CACHE) > 256:
+                    IMAGE_CACHE.clear()
+                IMAGE_CACHE[url] = data
+                return data
     except Exception:
         return None
+    return None
 
 
 def _load_font(size: int):
@@ -370,21 +380,36 @@ def _load_font(size: int):
     ]
     for path in candidates:
         if os.path.exists(path):
+            key = (path, size)
+            if key in FONT_CACHE:
+                return FONT_CACHE[key]
             try:
-                return ImageFont.truetype(path, size=size)
+                f = ImageFont.truetype(path, size=size)
+                FONT_CACHE[key] = f
+                return f
             except Exception:
                 pass
     return ImageFont.load_default()
 
 
 def _resolve_existing_image(path: str) -> str | None:
-    if path and os.path.exists(path):
+    if not path:
+        return None
+    if os.path.exists(path):
         return path
-    base, _ = os.path.splitext(path or "")
+    base, _ = os.path.splitext(path)
     for ext in (".jpg", ".jpeg", ".png", ".webp"):
         cand = base + ext
         if os.path.exists(cand):
             return cand
+    return None
+
+
+def _resolve_slot_avatar_file(avatars_dir: str, slot: int) -> str | None:
+    for name in (f"{slot}", f"slot_{slot}", f"bot_{slot}"):
+        p = _resolve_existing_image(os.path.join(avatars_dir, f"{name}.png"))
+        if p:
+            return p
     return None
 
 
@@ -393,43 +418,41 @@ def build_player_card_bytes(state: dict) -> bytes | None:
         return None
 
     card_path = _resolve_existing_image(PLAYER_CARD_PATH)
-    if card_path:
-        base_card = Image.open(card_path).convert("RGBA")
-    else:
-        base_card = Image.new("RGBA", (1280, 380), (42, 34, 30, 255))
-
+    base_card = Image.open(card_path).convert("RGBA") if card_path else Image.new("RGBA", (1280, 380), (35, 30, 28, 255))
     w, h = base_card.size
+
     item = state.get("current") or {}
     requester_name = state.get("requester_name") or "member"
     requester_avatar = state.get("requester_avatar_bytes")
     thumb_bytes = state.get("current_thumb_bytes")
 
+    # الغلاف يملأ الكارد بالكامل بدون قص مربع، مع الحفاظ على قالب الكارد الأصلي واضحاً
     if thumb_bytes:
         try:
             bg_img = Image.open(io.BytesIO(thumb_bytes)).convert("RGBA")
-            bg_img = ImageOps.fit(bg_img, (w, h), method=Image.Resampling.LANCZOS)
-            bg_img = bg_img.filter(ImageFilter.GaussianBlur(radius=2))
-            overlay = Image.new("RGBA", (w, h), (14, 12, 11, 145))
-            canvas = Image.alpha_composite(bg_img, overlay)
+            bg_img = ImageOps.fit(bg_img, (w, h), method=Image.Resampling.BILINEAR)
+            bg_img = bg_img.filter(ImageFilter.GaussianBlur(radius=1.5))
+            dark = Image.new("RGBA", (w, h), (10, 9, 9, 125))
+            canvas = Image.alpha_composite(bg_img, dark)
         except Exception:
             canvas = base_card.copy()
     else:
         canvas = base_card.copy()
 
     if card_path:
-        card_tint = base_card.copy()
-        card_tint.putalpha(135)
-        canvas = Image.alpha_composite(canvas, card_tint)
+        # إبقاء هوية الكارد الأصلي دون تغطيته بطبقة باهتة
+        canvas = Image.alpha_composite(canvas, base_card)
 
     draw = ImageDraw.Draw(canvas)
 
+    # بروفايل العضو المستدعي أعلى اليسار
     av_size = max(36, int(h * 0.12))
     av_x = int(w * 0.032)
     av_y = int(h * 0.085)
     if requester_avatar:
         try:
             av_img = Image.open(io.BytesIO(requester_avatar)).convert("RGBA")
-            av_img = ImageOps.fit(av_img, (av_size, av_size), method=Image.Resampling.LANCZOS)
+            av_img = ImageOps.fit(av_img, (av_size, av_size), method=Image.Resampling.BILINEAR)
             mask = Image.new("L", (av_size, av_size), 0)
             ImageDraw.Draw(mask).ellipse((0, 0, av_size, av_size), fill=255)
             canvas.paste(av_img, (av_x, av_y), mask)
@@ -484,7 +507,7 @@ def build_player_card_bytes(state: dict) -> bytes | None:
     draw.text((bar_x1, time_y), f"{fmt_time(elapsed)} / {dur_label}", fill=(255, 250, 245, 250), font=font_small)
 
     buf = io.BytesIO()
-    canvas.save(buf, format="PNG", optimize=True)
+    canvas.save(buf, format="PNG", optimize=False, compress_level=3)
     buf.seek(0)
     return buf.getvalue()
 
@@ -566,8 +589,16 @@ class MusicHubManager:
     async def sync_bot_avatar(self, slot: int, bot: commands.Bot):
         if bot.user is None or bot.is_closed():
             return
-        avatar_url = bot.user.display_avatar.with_format("png").with_size(256).url
         st = self.slots[slot]
+        local_file = _resolve_slot_avatar_file(self.avatars_dir, slot)
+        if local_file:
+            try:
+                with open(local_file, "rb") as f:
+                    st["avatar_bytes"] = f.read()
+                return
+            except Exception:
+                pass
+        avatar_url = bot.user.display_avatar.with_format("png").with_size(256).url
         if st.get("avatar_url") == avatar_url and st.get("avatar_bytes"):
             return
         raw = await asyncio.to_thread(_download_bytes, avatar_url)
@@ -616,23 +647,27 @@ class MusicHubManager:
         if not PIL_AVAILABLE:
             return None
         img = None
-        avatar_bytes = self.slots[slot].get("avatar_bytes")
-        if avatar_bytes:
+
+        # الأولوية القصوى لصورك الموجودة في assets/avatars
+        local_path = _resolve_slot_avatar_file(self.avatars_dir, slot)
+        if local_path:
             try:
-                img = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA")
+                img = Image.open(local_path).convert("RGBA")
             except Exception:
                 img = None
 
         if img is None:
-            path = _resolve_existing_image(os.path.join(self.avatars_dir, f"{slot}.png"))
-            if path:
-                img = Image.open(path).convert("RGBA")
-            else:
-                img = Image.new("RGBA", (size, size), (75, 52, 38, 255))
-                draw = ImageDraw.Draw(img)
-                draw.text((size // 3, size // 3), str(slot), fill=(245, 235, 225, 255))
+            avatar_bytes = self.slots[slot].get("avatar_bytes")
+            if avatar_bytes:
+                try:
+                    img = Image.open(io.BytesIO(avatar_bytes)).convert("RGBA")
+                except Exception:
+                    img = None
 
-        img = ImageOps.fit(img, (size, size), method=Image.Resampling.LANCZOS)
+        if img is None:
+            return None
+
+        img = ImageOps.fit(img, (size, size), method=Image.Resampling.BILINEAR)
         mask = Image.new("L", (size, size), 0)
         ImageDraw.Draw(mask).ellipse((0, 0, size, size), fill=255)
 
@@ -641,9 +676,6 @@ class MusicHubManager:
             img = Image.blend(gray, img, 0.2)
             dark = Image.new("RGBA", (size, size), (12, 10, 9, 170))
             img = Image.alpha_composite(img, dark)
-        else:
-            bright = Image.new("RGBA", (size, size), (255, 225, 195, 25))
-            img = Image.alpha_composite(img, bright)
 
         out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
         out.paste(img, (0, 0), mask)
@@ -678,7 +710,7 @@ class MusicHubManager:
             draw.ellipse((cx - rad, cy - rad, cx + rad, cy + rad), outline=ring_color, width=3)
 
         buf = io.BytesIO()
-        canvas.save(buf, format="PNG", optimize=True)
+        canvas.save(buf, format="PNG", optimize=False, compress_level=3)
         buf.seek(0)
         return buf.getvalue()
 
@@ -743,11 +775,6 @@ class MusicHubManager:
         slot = self.find_free_slot()
         if slot is None:
             await interaction.followup.send("جميع البوتات مشغولة حالياً.", ephemeral=True)
-            if interaction.message and self.panel_channel and interaction.message.channel.id != self.panel_channel.id:
-                try:
-                    await interaction.message.delete()
-                except Exception:
-                    pass
             return
 
         st = self.slots[slot]
@@ -756,11 +783,11 @@ class MusicHubManager:
         self.mark_busy(slot, interaction.guild.id, voice_channel.id)
         try:
             await st["summon_fn"](interaction.guild, voice_channel, text_channel)
-            await self.refresh_panel()
+            asyncio.create_task(self.refresh_panel())
             await interaction.followup.send(f"تم استدعاء البوت رقم {slot}.", ephemeral=True)
         except Exception as exc:
             self.mark_free(slot)
-            await self.refresh_panel()
+            asyncio.create_task(self.refresh_panel())
             await interaction.followup.send(f"تعذر الاستدعاء: `{exc}`", ephemeral=True)
 
     async def handle_bot_voice_update(self, guild: discord.Guild, bot_user_id: int, before_ch, after_ch):
@@ -970,7 +997,7 @@ class MusicBot(commands.Bot):
             hub = self.hub or ACTIVE_HUBS_BY_GUILD.get(guild_id) or GLOBAL_HUB
             if hub is not None and self.slot is not None:
                 hub.mark_free(self.slot)
-                await hub.refresh_panel()
+                asyncio.create_task(hub.refresh_panel())
         finally:
             state["switching_track"] = False
             state["play_lock"] = asyncio.Lock()
@@ -1328,12 +1355,13 @@ class PlayerView(discord.ui.View):
         custom_id="player:skip",
     )
     async def skip(self, button, interaction):
+        await interaction.response.defer(ephemeral=True)
         vc = interaction.guild.voice_client if interaction.guild else None
         if vc and (vc.is_playing() or vc.is_paused()):
             vc.stop()
-            await interaction.response.send_message("تم التخطي.", ephemeral=True)
+            await interaction.followup.send("تم التخطي.", ephemeral=True)
         else:
-            await interaction.response.send_message("ما في تشغيل حالي.", ephemeral=True)
+            await interaction.followup.send("ما في تشغيل حالي.", ephemeral=True)
 
     @discord.ui.button(
         label="إيقاف مؤقت",
@@ -1343,6 +1371,7 @@ class PlayerView(discord.ui.View):
         custom_id="player:pause",
     )
     async def pause(self, button, interaction):
+        await interaction.response.defer(ephemeral=True)
         gid = self._gid(interaction)
         s = self.bot._state(gid)
         vc = interaction.guild.voice_client if interaction.guild else None
@@ -1355,7 +1384,7 @@ class PlayerView(discord.ui.View):
             msg = "تم الإيقاف المؤقت."
         else:
             msg = "ما في تشغيل حالي."
-        await interaction.response.send_message(msg, ephemeral=True)
+        await interaction.followup.send(msg, ephemeral=True)
 
     @discord.ui.button(
         label="استئناف",
@@ -1365,6 +1394,7 @@ class PlayerView(discord.ui.View):
         custom_id="player:resume",
     )
     async def resume(self, button, interaction):
+        await interaction.response.defer(ephemeral=True)
         gid = self._gid(interaction)
         s = self.bot._state(gid)
         vc = interaction.guild.voice_client if interaction.guild else None
@@ -1376,7 +1406,7 @@ class PlayerView(discord.ui.View):
             msg = "تم الاستئناف."
         else:
             msg = "التشغيل غير متوقف مؤقتاً."
-        await interaction.response.send_message(msg, ephemeral=True)
+        await interaction.followup.send(msg, ephemeral=True)
 
     @discord.ui.button(
         label="خفض الصوت",
@@ -1386,6 +1416,7 @@ class PlayerView(discord.ui.View):
         custom_id="player:vol_down",
     )
     async def down(self, button, interaction):
+        await interaction.response.defer(ephemeral=True)
         gid = self._gid(interaction)
         s = self.bot._state(gid)
         s["volume"] = max(0.0, s["volume"] - 0.1)
@@ -1394,7 +1425,7 @@ class PlayerView(discord.ui.View):
             vc.source.volume = s["volume"]
         if vc and vc.channel:
             asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, force_new=False))
-        await interaction.response.send_message(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
+        await interaction.followup.send(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
 
     @discord.ui.button(
         label="رفع الصوت",
@@ -1404,6 +1435,7 @@ class PlayerView(discord.ui.View):
         custom_id="player:vol_up",
     )
     async def up(self, button, interaction):
+        await interaction.response.defer(ephemeral=True)
         gid = self._gid(interaction)
         s = self.bot._state(gid)
         s["volume"] = min(1.0, s["volume"] + 0.1)
@@ -1412,7 +1444,7 @@ class PlayerView(discord.ui.View):
             vc.source.volume = s["volume"]
         if vc and vc.channel:
             asyncio.create_task(self.bot.render_panel(gid, voice_channel=vc.channel, force_new=False))
-        await interaction.response.send_message(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
+        await interaction.followup.send(f"الصوت {int(s['volume'] * 100)}%", ephemeral=True)
 
     @discord.ui.button(
         label="تكرار",
@@ -1422,10 +1454,11 @@ class PlayerView(discord.ui.View):
         custom_id="player:loop",
     )
     async def repeat(self, button, interaction):
+        await interaction.response.defer(ephemeral=True)
         gid = self._gid(interaction)
         s = self.bot._state(gid)
         s["loop"] = not s["loop"]
-        await interaction.response.send_message(f"التكرار {'مفعل' if s['loop'] else 'متوقف'}.", ephemeral=True)
+        await interaction.followup.send(f"التكرار {'مفعل' if s['loop'] else 'متوقف'}.", ephemeral=True)
 
     @discord.ui.button(
         label="قائمة الانتظار",
@@ -1456,9 +1489,10 @@ class PlayerView(discord.ui.View):
         custom_id="player:leave",
     )
     async def leave(self, button, interaction):
+        await interaction.response.defer(ephemeral=True)
         gid = self._gid(interaction)
-        await self.bot.leave_guild(gid)
-        await interaction.response.send_message("خرج البوت من الروم.", ephemeral=True)
+        asyncio.create_task(self.bot.leave_guild(gid))
+        await interaction.followup.send("خرج البوت من الروم.", ephemeral=True)
 
     @discord.ui.button(
         label="تحديث اللوحة",
