@@ -376,7 +376,7 @@ def _تشغيل_محرك_بحث(
             "url": الرابط,
             "thumbnail": الغلاف,
             "duration": العنصر.get("duration"),
-            "uploader": (العنصر.get("uploader") or العنصر.get("channel") or "غير معروف").strip(),
+            "uploader": (البيانات.get("uploader") or البيانات.get("channel") or "غير معروف").strip(),
             "source": الوسم,
         })
     return النتائج
@@ -537,6 +537,11 @@ def _تطبيع_النص(النص: str, البديل: str = "") -> str:
             النظيف.append(حرف)
     النتيجة = " ".join("".join(النظيف).split()).strip()
     return النتيجة or البديل
+
+
+def _normalize_fancy_text(text: str, fallback: str = "") -> str:
+    """دالة توافق مطلوبة من font_fix.py لتجنب AttributeError."""
+    return _تطبيع_النص(text, البديل=fallback)
 
 
 def _sanitize_for_canvas(text: str) -> str:
@@ -904,7 +909,7 @@ class مدير_هب_الميوزك:
             return
         خانة_بيانات = self.slots[الخانة]
         خانة_بيانات["default_username"] = البوت.user.name
-        if خانة_بيانات.get("default_avatar_bytes") is None:
+        if خانه_بيانات.get("default_avatar_bytes") is None:
             رابط = البوت.user.display_avatar.with_format("png").with_size(256).url
             البيانات = await asyncio.get_running_loop().run_in_executor(منفذ_البحث, _تحميل_بايتات, رابط)
             if البيانات:
