@@ -1,11 +1,9 @@
 import asyncio
 import concurrent.futures
 import ctypes.util
-import importlib.util
 import io
 import json
 import os
-import random
 import re
 import subprocess
 import time
@@ -18,13 +16,12 @@ import discord
 from discord.ext import commands
 
 try:
-    from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
 
     متوفر_PIL = True
 except Exception:
     Image = None
     ImageDraw = None
-    ImageFilter = None
     ImageFont = None
     ImageOps = None
     متوفر_PIL = False
@@ -68,10 +65,13 @@ except Exception:
     max_workers=max(4, min(12, تزامن_البحث * 2))
 )
 كاش_البحث: dict[str, tuple[float, list[dict]]] = {}
+SEARCH_CACHE = كاش_البحث
 مدة_كاش_البحث = 300.0
 
 كاش_الصور: dict[str, bytes] = {}
+IMAGE_CACHE = كاش_الصور
 كاش_الخطوط: dict[tuple[str, int], object] = {}
+FONT_CACHE = كاش_الخطوط
 
 مسار_حالة_الهب = os.getenv("HUB_STATE_FILE", "/tmp/sudanship_hub_state.json").strip()
 مسار_لوق_الميوزك = os.getenv("MUSIC_LOG_FILE", "/tmp/sudanship_music_log.json").strip()
@@ -595,7 +595,6 @@ def _تحديد_مسار_صورة_موجودة(المسار: str) -> str | None:
         البديل = الأساس + امتداد
         if os.path.exists(البديل):
             return البديل
-    # فحص المسار المباشر في جذر المشروع كاحتياط
     اسم_الملف = os.path.basename(المسار)
     if os.path.exists(اسم_الملف):
         return اسم_الملف
@@ -640,7 +639,6 @@ def بناء_لوحة_تحكم_الروم(
     العرض, الارتفاع = اللوحة.size
     الرسام = ImageDraw.Draw(اللوحة)
 
-    # 1) رسم أفاتارات الأعضاء بشكل دائري كبير في المستطيل الأوسط الفاضي
     البشر = [عضو for عضو in الغرفة.members if not عضو.bot]
     أفاتارات_الأعضاء = أفاتارات_الأعضاء or {}
     if البشر:
@@ -673,11 +671,9 @@ def بناء_لوحة_تحكم_الروم(
                 width=4 if عضو.id == معرف_المالك else 2,
             )
 
-            # تاج 3D فوق صاحب الروم
             if عضو.id == معرف_المالك:
                 _رسم_تاج_ثلاثي_الأبعاد(الرسام, س + حجم_الدائرة // 2, ص - 36, int(حجم_الدائرة * 0.52))
 
-    # 2) دمج غلاف الأغنية الحالية في الشريط السفلي
     if بيانات_الغلاف:
         try:
             حجم_الغلاف = max(64, int(الارتفاع * 0.11))
