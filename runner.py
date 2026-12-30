@@ -214,6 +214,28 @@ async def _finished_item(self, gid, generation=None):
 m.بوت_الميوزك.تشغيل_مقطع = _play_item
 m.بوت_الميوزك.عند_انتهاء_المقطع = _finished_item
 
+
+# if YouTube refuses, try SoundCloud
+async def _fallback(self, item):
+    loop = asyncio.get_running_loop()
+    try:
+        url = await loop.run_in_executor(m.منفذ_البحث, m.استخراج_رابط_البث, item["url"])
+        return item, url
+    except Exception as exc:
+        print("[TRY SOUNDCLOUD]", str(exc)[-150:], flush=True)
+    query = m._تنظيف_استعلام_بديل(item.get("title", ""), "")
+    found = await loop.run_in_executor(m.منفذ_البحث, m._تشغيل_محرك_بحث, "sc", query, 8)
+    for other in found[:5]:
+        try:
+            url = await loop.run_in_executor(m.منفذ_البحث, m.استخراج_رابط_البث, other["url"])
+            return {**item, "url": other["url"], "source": "sc"}, url
+        except Exception:
+            continue
+    raise RuntimeError("يوتيوب رفض، وما لقيتها في ساوند كلاود.")
+
+
+m.بوت_الميوزك._استخراج_مع_بديل = _fallback
+
 # 4) only the parent manages rooms, and it stays in creator room 1
 Bot = m.بوت_الميوزك
 _ready, _voice, _message = Bot.on_ready, Bot.on_voice_state_update, Bot.on_message
