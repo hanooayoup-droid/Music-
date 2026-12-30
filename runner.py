@@ -1,6 +1,5 @@
 import asyncio
 import time
-import random
 
 import discord
 
@@ -13,9 +12,14 @@ try:
 except Exception as exc:
     print("[ZAKHRAFA FAILED]", exc, flush=True)
 
+try:
+    import font_fix  # noqa: F401
+except Exception as exc:
+    print("[FONT FAILED]", exc, flush=True)
+
 REFRESH = 120
 
-# 1) voice connect - إزالة self_deaf
+# 1) voice connect — إزالة self_deaf القسري
 _orig_connect = discord.abc.Connectable.connect
 
 async def _connect(self, *args, **kwargs):
@@ -24,7 +28,7 @@ async def _connect(self, *args, **kwargs):
 
 discord.abc.Connectable.connect = _connect
 
-# 2) one panel at a time per room
+# 2) تحديث اللوحة: مرة واحدة لكل روم — sleep مخفّض (0.3 بدل 1) للسرعة
 _orig_update = m.مدير_هب_الميوزك.تحديث_لوحة_الروم_المؤقت
 _locks, _waiting, _last = {}, {}, {}
 
@@ -34,14 +38,14 @@ async def _update(self, room_id, إجبار_الإرسال=False):
         return
     _waiting[room_id] = إجبار_الإرسال
     async with _locks.setdefault(room_id, asyncio.Lock()):
-        await asyncio.sleep(1)
+        await asyncio.sleep(0.3)
         force = _waiting.pop(room_id, False)
         _last[room_id] = time.monotonic()
         await _orig_update(self, room_id, force)
 
 m.مدير_هب_الميوزك.تحديث_لوحة_الروم_المؤقت = _update
 
-# 3) emoji buttons
+# 3) أزرار الإيموجي
 BUTTONS = [
     ("play", "1_", "▶"), ("pause", "3_", "⏸"), ("stop", "2_", "⏹"),
     ("prev", "11_", "⏮"), ("next", "10_", "⏭"),
@@ -64,7 +68,7 @@ def _emoji(hub, guild, name, fallback):
         if bot:
             emojis += list(bot.emojis)
     for emoji in emojis:
-        if emoji.name.lower() == name and emoji.available:
+        if emoji.name and emoji.name.lower() == name and emoji.available:
             return emoji
     return fallback
 
@@ -75,7 +79,7 @@ class _Choice:
 async def _playback(hub, room_id, action, interaction):
     data = hub.temp_rooms.get(room_id)
     if not data or interaction.user.id != data["owner_id"]:
-        await interaction.response.send_message("لصاحب الروم فقط.", ephemeral=True, delete_after=6)
+        await interaction.response.send_message("لصاحب الروم فقط.", ephemeral=True, delete_after=5)
         return
     if not await m.تأجيل_آمن(interaction):
         return
@@ -128,7 +132,7 @@ async def _playback(hub, room_id, action, interaction):
             text = "\n".join(names) or "القائمة فاضية."
     except Exception as exc:
         print("[BUTTON FAILED]", action, exc, flush=True)
-        text = "حصل خطأ، شوف السجل."
+        text = "حصل خطأ."
     await m.إرسال_متابعة_آمن(interaction, content=text, ephemeral=True)
 
 class Panel(discord.ui.View):
@@ -162,7 +166,7 @@ class _Play:
 _old_panel = m.لوحة_تحكم_الروم_المؤقت
 m.لوحة_تحكم_الروم_المؤقت = Panel
 
-# history and autoplay
+# history و autoplay
 _play = m.بوت_الميوزك.تشغيل_مقطع
 _finished = m.بوت_الميوزك.عند_انتهاء_المقطع
 
@@ -179,9 +183,9 @@ async def _auto(bot, gid):
     if not now:
         return False
     query = now.get("uploader")
-    if not query or query == "غير معروف":
+    if not query or query in ("غير معروف", "Unknown artist"):
         query = now.get("title")
-    found = await asyncio.get_running_loop().run_in_executor(m.منفذ_البحث, m.البحث_عن_مقطع, query)
+    found = await asyncio.get_running_loop().run_in_executor(m.منفذ_البحث, m.media_search, query)
     used = {x.get("url") for x in state["history"] + [now]}
     for item in found:
         if item["url"] not in used:
@@ -201,14 +205,13 @@ async def _finished_item(self, gid, generation=None):
 m.بوت_الميوزك.تشغيل_مقطع = _play_item
 m.بوت_الميوزك.عند_انتهاء_المقطع = _finished_item
 
-# 4) only the parent manages rooms
+# 4) الأب يدير الرومات
 Bot = m.بوت_الميوزك
 _ready, _voice, _message = Bot.on_ready, Bot.on_voice_state_update, Bot.on_message
 
 async def _stay(bot):
     channel = bot.get_channel(m.معرف_كريت_روم_1)
     if channel is None:
-        print("[PARENT] creator room 1 not found", flush=True)
         return
     voice = channel.guild.voice_client
     if voice and voice.is_connected():
@@ -217,6 +220,18 @@ async def _stay(bot):
         await bot.connect_vc(channel.guild, channel)
     except Exception as exc:
         print("[PARENT JOIN FAILED]", repr(exc), flush=True)
+
+async def _cache_cleaner():
+    """تنظيف الكاشات — يعمل داخل الحلقة الرئيسية"""
+    while True:
+        await asyncio.sleep(1800)
+        now = time.monotonic()
+        for key in [k for k, v in m.كاش_البحث.items() if now - v[0] > m.SEARCH_CACHE_TTL]:
+            m.كاش_البحث.pop(key, None)
+        for gid in [g for g, v in m.كاش_الأعضاء.items() if now - v[0] > m.MEMBERS_TTL * 2]:
+            m.كاش_الأعضاء.pop(gid, None)
+        for url in [u for u, v in m.كاش_الأفاتار.items() if now - v[0] > m.AVATAR_TTL]:
+            m.كاش_الأفاتار.pop(url, None)
 
 async def _loop(bot):
     while not bot.is_closed():
@@ -235,6 +250,7 @@ async def on_ready(self):
     print(f"[PARENT READY] {self.user}", flush=True)
     if getattr(self, "_room_loop", None) is None:
         self._room_loop = asyncio.create_task(_loop(self))
+        self._cleaner = asyncio.create_task(_cache_cleaner())  # ← هنا وليس وقت الاستيراد
 
 async def on_voice_state_update(self, member, before, after):
     if self.slot == 0 and before.channel != after.channel:
@@ -252,14 +268,5 @@ try:
     import extra  # noqa: F401
 except Exception as exc:
     print("[EXTRA FAILED]", repr(exc), flush=True)
-
-# =====================================================================
-# استيراد التحسينات الإضافية (v2_patch) في النهاية
-# =====================================================================
-try:
-    import v2_patch  # noqa: F401
-    print("[V2 PATCH LOADED]", flush=True)
-except Exception as exc:
-    print("[V2 FAILED]", exc, flush=True)
 
 asyncio.run(m.run_sudanship_hub())
