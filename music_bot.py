@@ -546,6 +546,10 @@ def _sanitize_for_canvas(text: str) -> str:
 
 def _مسارات_الخطوط() -> list[str]:
     return [
+        "notosansarabic-700.ttf",
+        "notosansarabic-400.ttf",
+        "/app/notosansarabic-700.ttf",
+        "/app/notosansarabic-400.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
         "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
@@ -554,10 +558,15 @@ def _مسارات_الخطوط() -> list[str]:
     ]
 
 
+def _font_candidates() -> list[str]:
+    """دالة توافق مطلوبة من font_fix.py لتجنب AttributeError."""
+    return _مسارات_الخطوط()
+
+
 def _تحميل_خط(الحجم: int):
     if not متوفر_PIL:
         return None
-    for مسار in _مسارات_الخطوط():
+    for مسار in _font_candidates():
         if os.path.exists(مسار):
             المفتاح = (مسار, الحجم)
             if المفتاح in كاش_الخطوط:
@@ -571,6 +580,11 @@ def _تحميل_خط(الحجم: int):
     return ImageFont.load_default()
 
 
+def _load_font(size: int):
+    """دالة توافق إضافية لملفات الترقيع الخارجية."""
+    return _تحميل_خط(size)
+
+
 def _تحديد_مسار_صورة_موجودة(المسار: str) -> str | None:
     if not المسار:
         return None
@@ -581,6 +595,10 @@ def _تحديد_مسار_صورة_موجودة(المسار: str) -> str | None:
         البديل = الأساس + امتداد
         if os.path.exists(البديل):
             return البديل
+    # فحص المسار المباشر في جذر المشروع كاحتياط
+    اسم_الملف = os.path.basename(المسار)
+    if os.path.exists(اسم_الملف):
+        return اسم_الملف
     return None
 
 
@@ -855,9 +873,7 @@ class مدير_هب_الميوزك:
             }
             for خانة in range(1, عدد_البوتات + 1)
         }
-        # رومات مؤقتة: channel_id -> بيانات الروم
         self.temp_rooms: dict[int, dict] = {}
-        # مهلة تغيير البروفايل لكل مالك
         self.profile_cooldowns: dict[int, float] = {}
         self.panel_message: discord.Message | None = None
         self.panel_channel: discord.TextChannel | None = None
@@ -892,7 +908,7 @@ class مدير_هب_الميوزك:
             return
         خانة_بيانات = self.slots[الخانة]
         خانة_بيانات["default_username"] = البوت.user.name
-        if خانه_بيانات.get("default_avatar_bytes") is None:
+        if خانة_بيانات.get("default_avatar_bytes") is None:
             رابط = البوت.user.display_avatar.with_format("png").with_size(256).url
             البيانات = await asyncio.get_running_loop().run_in_executor(منفذ_البحث, _تحميل_بايتات, رابط)
             if البيانات:
@@ -912,7 +928,7 @@ class مدير_هب_الميوزك:
         خانة_بيانات["channel_id"] = None
 
     def _الخانة_متاحة_فعلياً(self, الخانة: int, السيرفر: discord.Guild) -> bool:
-        خانة_بيانات = self.slots[الانة]
+        خانة_بيانات = self.slots[الخانة]
         if خانة_بيانات["summon_fn"] is None or خانة_بيانات["busy"]:
             return False
         مرجع = خانة_بيانات.get("bot_ref")
@@ -966,7 +982,6 @@ class مدير_هب_الميوزك:
         العضو: discord.Member,
         العميل_المراقب: commands.Bot,
     ) -> str:
-        """يطبق اسم العضو وصورته على البوت المرتبط تلقائياً مع فحص البنر ومراعاة Rate Limit."""
         خانة_بيانات = self.slots.get(الخانة)
         مرجع_البوت: commands.Bot | None = خانة_بيانات.get("bot_ref") if خانة_بيانات else None
         if مرجع_البوت is None or مرجع_البوت.user is None:
@@ -1032,7 +1047,6 @@ class مدير_هب_الميوزك:
     ):
         السيرفر = العضو.guild
         async with self._room_lock:
-            # منع إنشاء أكثر من روم لنفس العضو إذا كان يملك روماً نشطاً
             for بيانات in self.temp_rooms.values():
                 if بيانات.get("owner_id") == العضو.id:
                     الروم_الحالي = السيرفر.get_channel(بيانات["channel_id"])
@@ -1048,7 +1062,6 @@ class مدير_هب_الميوزك:
                 if الخانة is None:
                     return
                 خانة_بيانات = self.slots[الخانة]
-                مرجع_البوت = خانة_بيانات.get("bot_ref")
                 عضو_البوت = السيرفر.get_member(خانة_بيانات["bot_user_id"]) if خانة_بيانات.get("bot_user_id") else None
                 الكاتيجوري = self._تحديد_الكاتيجوري_المؤقت(السيرفر)
                 اسم_الروم = _تطبيع_النص(العضو.display_name, البديل="روم مؤقت")[:90]
@@ -1096,7 +1109,6 @@ class مدير_هب_الميوزك:
                 except Exception as خطأ:
                     print(f"[SUMMON TEMP ERROR] {خطأ}", flush=True)
 
-            # تطبيق بروفايل العضو واسمه تلقائياً على البوت المرتبط
             حالة_الهوية = await self.تطبيق_هوية_العضو_على_البوت(الخانة, العضو, العميل_المراقب)
             print(f"[TEMP ROOM] {الروم_الجديد.id} | owner={العضو.id} | slot={الخانة} | {حالة_الهوية}", flush=True)
 
@@ -1121,7 +1133,6 @@ class مدير_هب_الميوزك:
         المالك_الجديد = البشر[0]
         if بيانات["owner_id"] != المالك_الجديد.id:
             بيانات["owner_id"] = المالك_الجديد.id
-            # تثبيت البروفايل والاسم كما هما لتفادي القلتشات، ومنح الصلاحيات للمالك الجديد فقط
             عضو_البوت = السيرفر.get_member(بيانات["bot_user_id"]) if بيانات.get("bot_user_id") else None
             الصلاحيات = _بناء_صلاحيات_الروم_المؤقت(
                 السيرفر=السيرفر,
@@ -1340,7 +1351,6 @@ class نافذة_تحديد_الحد(discord.ui.Modal):
         except ValueError:
             await التفاعل.response.send_message("أدخل رقماً صحيحاً بين 0 و 99.", ephemeral=True)
             return
-        # تحديث حد الأعضاء فقط دون إخفاء الروم
         await الروم.edit(user_limit=العدد, reason="تحديد حد الأعضاء")
         await التفاعل.response.send_message(f"تم ضبط حد الأعضاء على: **{العدد}**", ephemeral=True)
 
@@ -1491,7 +1501,6 @@ class قائمة_تحكم_الروم(discord.ui.Select):
             return
         if الاختيار == "lock_toggle":
             بيانات["locked"] = not بيانات["locked"]
-            # قفل الروم فقط دون إخفائه مع الإبقاء على الكاميرا واللايف
             await الروم.set_permissions(
                 التفاعل.guild.default_role,
                 connect=not بيانات["locked"],
@@ -1504,7 +1513,6 @@ class قائمة_تحكم_الروم(discord.ui.Select):
             return
         if الاختيار == "hide_toggle":
             بيانات["hidden"] = not بيانات["hidden"]
-            # إخفاء/إظهار الروم فقط مع الإبقاء على صلاحيات مشاركة الشاشة والصوت
             await الروم.set_permissions(
                 التفاعل.guild.default_role,
                 view_channel=not بيانات["hidden"],
@@ -1640,13 +1648,11 @@ class بوت_الميوزك(commands.Bot):
         if not هب:
             return
 
-        # 1) مراقبة الكريت روم 1 و 2 لإنشاء الرومات المؤقتة فوراً
         if not العضو.bot and بعد.channel and بعد.channel.id in (معرف_كريت_روم_1, معرف_كريت_روم_2):
             رقم_الكريت = 1 if بعد.channel.id == معرف_كريت_روم_1 else 2
             asyncio.create_task(هب.إنشاء_روم_مؤقت_للعضو(العضو, self, رقم_الكريت=رقم_الكريت))
             return
 
-        # 2) مراقبة خروج/دخول الأعضاء في الرومات المؤقتة لنقل الملكية أو الحذف وتحديث اللوحة
         غرف_مؤثرة = set()
         if قبل.channel and قبل.channel.id in هب.temp_rooms:
             غرف_مؤثرة.add(قبل.channel.id)
@@ -1672,13 +1678,12 @@ class بوت_الميوزك(commands.Bot):
     async def on_message(self, الرسالة: discord.Message):
         if الرسالة.author.bot or not الرسالة.guild:
             return
-        هب = self.hub or الهبات_حسب_السيرفر.get( الرسالة.guild.id) or الهب_العام
+        هب = self.hub or الهبات_حسب_السيرفر.get(الرسالة.guild.id) or الهب_العام
         if not هب:
             return
 
         المحتوى = الرسالة.content.strip()
         if المحتوى in ("-تشغيل", "-ايقاف"):
-            # يعمل فقط داخل روم صوتي مؤقت لصاحب الروم
             عضو = الرسالة.author if isinstance(الرسالة.author, discord.Member) else None
             قناة_الصوت = عضو.voice.channel if عضو and عضو.voice else None
             if not قناة_الصوت or قناة_الصوت.id not in هب.temp_rooms:
@@ -1821,7 +1826,7 @@ class بوت_الميوزك(commands.Bot):
                     if الخطأ:
                         print(f"[خطأ صوت] {الخطأ}", flush=True)
                     ح = self._state(معرف_السيرفر)
-                    if h.get("switching_track") or h.get("stopped_manually") or h.get("play_generation") != الجيل:
+                    if ح.get("switching_track") or ح.get("stopped_manually") or ح.get("play_generation") != الجيل:
                         return
                     try:
                         asyncio.run_coroutine_threadsafe(self.عند_انتهاء_المقطع(معرف_السيرفر, الجيل), self.loop)
