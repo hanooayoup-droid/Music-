@@ -8,7 +8,7 @@ import music_bot as m
 print("[START] runner", flush=True)
 
 try:
-    import font_fix  # noqa: F401   ← الخط العربي
+    import font_fix  # noqa: F401
 except Exception as exc:
     print("[FONT FAILED]", exc, flush=True)
 
@@ -19,14 +19,14 @@ except Exception as exc:
 
 REFRESH = 120
 
-# 1) إزالة self_deaf القسري (يقلل timeout)
+# 1) إزالة self_deaf القسري
 _orig_connect = discord.abc.Connectable.connect
 async def _connect(self, *args, **kwargs):
     kwargs.pop("self_deaf", None)
     return await _orig_connect(self, *args, **kwargs)
 discord.abc.Connectable.connect = _connect
 
-# 2) تحديث اللوحة: مرة واحدة لكل روم — sleep مخفّض للسرعة
+# 2) تحديث اللوحة: مرة واحدة لكل روم
 _orig_update = m.مدير_هب_الميوزك.تحديث_لوحة_الروم_المؤقت
 _locks, _waiting, _last = {}, {}, {}
 async def _update(self, room_id, إجبار_الإرسال=False):
@@ -41,23 +41,44 @@ async def _update(self, room_id, إجبار_الإرسال=False):
         await _orig_update(self, room_id, force)
 m.مدير_هب_الميوزك.تحديث_لوحة_الروم_المؤقت = _update
 
-# 3) الأزرار: أغاني أولاً ثم روم — بأسماء إيموجيات السيرفر
-BUTTONS = [
-    ("play", "play", "▶"), ("pause", "pause", "⏸"), ("stop", "stop", "⏹"),
-    ("prev", "prev", "⏮"), ("next", "next", "⏭"),
-    ("loop", "loop", "🔁"), ("auto", "auto", "🔀"),
-    ("down", "down", "🔉"), ("up", "up", "🔊"), ("queue", "queue", "📜"),
-    ("back10", "back10", "⏪"), ("fwd10", "fwd10", "⏩"), ("info", "info", "ℹ"),
-    ("rename", "rename", "✏"), ("limit", "limit", "👥"),
-    ("lock_toggle", "lock", "🔒"), ("hide_toggle", "hide", "🙈"), ("chat_toggle", "lock_chat", "💬"),
-    ("mute", "mute", "🔇"), ("deafen", "deafen", "🎧"),
-    ("move", "move", "📥"), ("kick", "kick", "👢"), ("ban", "ban", "⛔"),
-    ("trust", "trust", "🤝"), ("sleep", "sleep", "🌙"),
+# =====================================================================
+# الأزرار: روم أولاً ثم أغاني — أسماء إيموجيات السيرفر
+# =====================================================================
+ROOM_BTNS = [
+    ("rename", "rename", "✏️"),
+    ("limit", "limit", "👥"),
+    ("lock_toggle", "lock", "🔒"),
+    ("hide_toggle", "hide", "🙈"),
+    ("chat_toggle", "lock_chat", "💬"),
+    ("mute", "mute_all", "🔇"),
+    ("deafen", "unmute_all", "🎧"),
+    ("move", "invite", "📥"),
+    ("kick", "clear_chat", "👢"),
+    ("ban", "ban", "⛔"),
+    ("unban", "unban", "✅"),
+    ("trust", "trust", "🤝"),
+    ("untrust", "untrust", "➖"),
+    ("delete_room", "exit", "🚪"),
+    ("sleep", "sleep", "🌙"),
 ]
-PLAYBACK = ("pause", "stop", "prev", "next", "loop", "auto", "down", "up", "queue")
+MUSIC_BTNS = [
+    ("play", "1_", "▶️"),
+    ("pause", "3_", "⏸️"),
+    ("stop", "2_", "⏹️"),
+    ("prev", "11_", "⏮️"),
+    ("next", "10_", "⏭️"),
+    ("loop", "loop", "🔁"),
+    ("auto", "smartautoplay", "🔀"),
+    ("down", "10_low", "🔉"),
+    ("up", "10raf", "🔊"),
+    ("queue", "12_", "📜"),
+]
+ALL_BTNS = ROOM_BTNS + MUSIC_BTNS   # 25 زر = 5 صفوف × 5 (بلا Select)
 
-def _emoji(hub, guild, key, fallback):
-    name = m.أسماء_الإيموجيات.get(key, key)
+PLAYBACK = ("pause", "stop", "prev", "next", "loop", "auto", "down", "up", "queue")
+MEMBER_ACTIONS = ("mute", "deafen", "move", "kick", "ban", "unban", "trust", "untrust")
+
+def _emoji(hub, guild, name, fallback):
     emojis = list(guild.emojis) if guild else []
     bots = [hub.parent_bot] + [s.get("bot_ref") for s in hub.slots.values()]
     for bot in bots:
@@ -74,6 +95,9 @@ class _Choice:
 
 sleepers = {}
 
+# =====================================================================
+# أزرار الأغاني
+# =====================================================================
 async def _playback(hub, room_id, action, interaction):
     data = hub.temp_rooms.get(room_id)
     if not data or interaction.user.id != data["owner_id"]:
@@ -126,71 +150,102 @@ async def _playback(hub, room_id, action, interaction):
         elif action == "queue":
             names = [f"{i}. {x['title'][:60]}" for i, x in enumerate(state["queue"][:10], 1)]
             text = "\n".join(names) or "القائمة فاضية."
-        elif action in ("back10", "fwd10"):
-            text = await _seek(hub, room_id, action, interaction)
-        elif action == "info":
-            now = state.get("current")
-            text = now["title"] if now else "ما في أغنية شغالة."
-        elif action == "sleep":
-            old = sleepers.pop(room_id, None)
-            if old and not old.done():
-                old.cancel(); text = "اتلغى مؤقت النوم."
-            else:
-                async def later():
-                    await asyncio.sleep(1800)
-                    await hub.حذف_روم_مؤقت(room_id)
-                sleepers[room_id] = asyncio.create_task(later())
-                text = "الروم هيتقفل بعد 30 دقيقة."
     except Exception as exc:
         print("[BUTTON FAILED]", action, exc, flush=True)
         text = "حصل خطأ."
     await m.إرسال_متابعة_آمن(interaction, content=text, ephemeral=True)
 
-async def _seek(hub, room_id, action, interaction):
-    bot = hub.slots[hub.temp_rooms[room_id]["slot"]]["bot_ref"]
-    gid = interaction.guild.id
-    state = bot._state(gid)
-    voice = interaction.guild.voice_client
-    now = state.get("current")
-    if not (voice and voice.source and now and now.get("stream")):
-        return "ما في أغنية شغالة."
-    old = voice.source
-    pos = getattr(old, "offset", 0) + getattr(old, "frames", 0) * 0.02
-    pos = max(0, pos + (10 if action == "fwd10" else -10))
-    new = discord.PCMVolumeTransformer(
-        discord.FFmpegPCMAudio(now["stream"],
-            before_options=f"-nostdin -reconnect 1 -reconnect_streamed 1 -ss {pos:.0f}",
-            options="-vn -b:a 192k -af loudnorm=I=-16:TP=-1.5:LRA=11"),
-        volume=state["volume"])
-    new.offset = pos
-    new.frames = 0
-    voice.source = new
-    old.cleanup()
-    return f"الموضع {int(pos)//60}:{int(pos)%60:02d}"
+# =====================================================================
+# أزرار الروم
+# =====================================================================
+async def _room_action(hub, room_id, action, interaction):
+    data = hub.temp_rooms.get(room_id)
+    if not data or interaction.user.id != data["owner_id"]:
+        await interaction.response.send_message("لصاحب الروم فقط.", ephemeral=True, delete_after=5)
+        return
+    guild = interaction.guild
+    الروم = guild.get_channel(room_id) if guild else None
 
+    if action == "rename":
+        await interaction.response.send_modal(m.نافذة_تغيير_اسم_الروم(hub, room_id)); return
+    if action == "limit":
+        await interaction.response.send_modal(m.نافذة_تحديد_الحد(hub, room_id)); return
+
+    if action in ("lock_toggle", "hide_toggle", "chat_toggle") and isinstance(الروم, discord.VoiceChannel):
+        if action == "lock_toggle":
+            data["locked"] = not data["locked"]
+            await الروم.set_permissions(guild.default_role, connect=not data["locked"],
+                                        stream=True, view_channel=not data["hidden"])
+            txt = f"تم {'قفل' if data['locked'] else 'فتح'} الروم."
+        elif action == "hide_toggle":
+            data["hidden"] = not data["hidden"]
+            await الروم.set_permissions(guild.default_role, view_channel=not data["hidden"], stream=True)
+            txt = f"تم {'إخفاء' if data['hidden'] else 'إظهار'} الروم."
+        else:
+            data["chat_locked"] = not data["chat_locked"]
+            await الروم.set_permissions(guild.default_role, send_messages=not data["chat_locked"])
+            txt = f"تم {'قفل' if data['chat_locked'] else 'فتح'} الشات."
+        await interaction.response.send_message(txt, ephemeral=True, delete_after=5)
+        return
+
+    if action == "delete_room":
+        await interaction.response.send_message("حذف...", ephemeral=True, delete_after=5)
+        await hub.حذف_روم_مؤقت(room_id)
+        return
+
+    if action == "sleep":
+        old = sleepers.pop(room_id, None)
+        if old and not old.done():
+            old.cancel()
+            await interaction.response.send_message("اتلغى مؤقت النوم.", ephemeral=True, delete_after=5)
+        else:
+            async def later():
+                await asyncio.sleep(1800)
+                await hub.حذف_روم_مؤقت(room_id)
+            sleepers[room_id] = asyncio.create_task(later())
+            await interaction.response.send_message("الروم هيتقفل بعد 30 دقيقة.", ephemeral=True, delete_after=5)
+        return
+
+    if action in MEMBER_ACTIONS:
+        if not await m.تأجيل_آمن(interaction):
+            return
+        if action in ("mute", "deafen", "kick"):
+            pool = [x for x in (الروم.members if isinstance(الروم, discord.VoiceChannel) else []) if not x.bot]
+        else:
+            pool = await m._أعضاء_السيرفر(guild)
+        if not pool:
+            await m.إرسال_متابعة_آمن(interaction, content="لا أعضاء متاحون.", ephemeral=True)
+            return
+        v = discord.ui.View(timeout=120)
+        v.add_item(m.قائمة_أعضاء_محددة(hub, room_id, action, pool))
+        await m.إرسال_متابعة_آمن(interaction, content="اختر العضو:", view=v, ephemeral=True)
+        return
+
+# =====================================================================
+# اللوحة: 25 زر فقط — روم أولاً ثم أغاني (بلا Select = بلا كراش)
+# =====================================================================
 class Panel(discord.ui.View):
     def __init__(self, hub, room_id, السيرفر=None):
         super().__init__(timeout=None)
         self.hub, self.room_id = hub, room_id
-        for i, (action, key, fallback) in enumerate(BUTTONS):
+        for i, (action, name, fallback) in enumerate(ALL_BTNS):
             button = discord.ui.Button(
-                emoji=_emoji(hub, السيرفر, key, fallback),
+                emoji=_emoji(hub, السيرفر, name, fallback),
                 style=discord.ButtonStyle.secondary,
                 row=i // 5,
             )
             button.callback = self._action(action)
             self.add_item(button)
-        self.add_item(m.قائمة_تحكم_الروم(hub, room_id, السيرفر=السيرفر))
+        # ⚠️ لا يوجد add_item(قائمة_تحكم_الروم) — هذا كان سبب الكراش
 
     def _action(self, action):
         async def run(interaction):
             if action == "play":
                 await _old_panel._تشغيل(_Play(self.hub, self.room_id), interaction)
-            elif action in PLAYBACK or action in ("back10", "fwd10", "info", "sleep"):
+            elif action in PLAYBACK:
                 await _playback(self.hub, self.room_id, action, interaction)
             else:
-                choice = _Choice(self.hub, self.room_id, action)
-                await m.قائمة_تحكم_الروم.callback(choice, interaction)
+                await _room_action(self.hub, self.room_id, action, interaction)
         return run
 
 class _Play:
@@ -198,7 +253,7 @@ class _Play:
         self.هب, self.معرف_الروم = hub, room_id
 
 _old_panel = m.لوحة_تحكم_الروم_المؤقت
-m.لوحة_تحكم_الروم_المؤقت = Panel   # ← يستبدل الكلاس الفارغ في music_bot.py
+m.لوحة_تحكم_الروم_المؤقت = Panel
 
 # history و autoplay
 _play = m.بوت_الميوزك.تشغيل_مقطع
@@ -235,7 +290,7 @@ async def _finished_item(self, gid, generation=None):
 m.بوت_الميوزك.تشغيل_مقطع = _play_item
 m.بوت_الميوزك.عند_انتهاء_المقطع = _finished_item
 
-# 4) الأب يدير الرومات فقط — بدون اتصال صوتي (هذا سبب الـ TimeoutError)
+# الأب يدير الرومات فقط — بدون اتصال صوتي (سبب الـ TimeoutError)
 Bot = m.بوت_الميوزك
 _ready, _voice, _message = Bot.on_ready, Bot.on_voice_state_update, Bot.on_message
 
@@ -252,7 +307,6 @@ async def _cache_cleaner():
 
 async def _loop(bot):
     while not bot.is_closed():
-        # ====== لا _stay: الأب لا يتصل صوتياً ======
         for room_id in list(bot.hub.temp_rooms):
             if time.monotonic() - _last.get(room_id, 0) >= REFRESH:
                 try:
