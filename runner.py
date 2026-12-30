@@ -1,5 +1,6 @@
 import asyncio
 import time
+import random
 
 import discord
 
@@ -14,21 +15,18 @@ except Exception as exc:
 
 REFRESH = 120
 
-# 1) voice connect
+# 1) voice connect - إزالة self_deaf
 _orig_connect = discord.abc.Connectable.connect
-
 
 async def _connect(self, *args, **kwargs):
     kwargs.pop("self_deaf", None)
     return await _orig_connect(self, *args, **kwargs)
-
 
 discord.abc.Connectable.connect = _connect
 
 # 2) one panel at a time per room
 _orig_update = m.مدير_هب_الميوزك.تحديث_لوحة_الروم_المؤقت
 _locks, _waiting, _last = {}, {}, {}
-
 
 async def _update(self, room_id, إجبار_الإرسال=False):
     if room_id in _waiting:
@@ -41,10 +39,9 @@ async def _update(self, room_id, إجبار_الإرسال=False):
         _last[room_id] = time.monotonic()
         await _orig_update(self, room_id, force)
 
-
 m.مدير_هب_الميوزك.تحديث_لوحة_الروم_المؤقت = _update
 
-# 3) emoji buttons (name in server, fallback)
+# 3) emoji buttons
 BUTTONS = [
     ("play", "1_", "▶"), ("pause", "3_", "⏸"), ("stop", "2_", "⏹"),
     ("prev", "11_", "⏮"), ("next", "10_", "⏭"),
@@ -60,7 +57,6 @@ BUTTONS = [
 ]
 PLAYBACK = ("pause", "stop", "prev", "next", "loop", "auto", "down", "up", "queue")
 
-
 def _emoji(hub, guild, name, fallback):
     emojis = list(guild.emojis) if guild else []
     bots = [hub.parent_bot] + [s.get("bot_ref") for s in hub.slots.values()]
@@ -72,16 +68,14 @@ def _emoji(hub, guild, name, fallback):
             return emoji
     return fallback
 
-
 class _Choice:
     def __init__(self, hub, room_id, value):
         self.هب, self.معرف_الروم, self.values = hub, room_id, [value]
 
-
 async def _playback(hub, room_id, action, interaction):
     data = hub.temp_rooms.get(room_id)
     if not data or interaction.user.id != data["owner_id"]:
-        await interaction.response.send_message("لصاحب الروم فقط.", ephemeral=True)
+        await interaction.response.send_message("لصاحب الروم فقط.", ephemeral=True, delete_after=6)
         return
     if not await m.تأجيل_آمن(interaction):
         return
@@ -137,7 +131,6 @@ async def _playback(hub, room_id, action, interaction):
         text = "حصل خطأ، شوف السجل."
     await m.إرسال_متابعة_آمن(interaction, content=text, ephemeral=True)
 
-
 class Panel(discord.ui.View):
     def __init__(self, hub, room_id, السيرفر=None):
         super().__init__(timeout=None)
@@ -162,11 +155,9 @@ class Panel(discord.ui.View):
                 await m.قائمة_تحكم_الروم.callback(choice, interaction)
         return run
 
-
 class _Play:
     def __init__(self, hub, room_id):
         self.هب, self.معرف_الروم = hub, room_id
-
 
 _old_panel = m.لوحة_تحكم_الروم_المؤقت
 m.لوحة_تحكم_الروم_المؤقت = Panel
@@ -175,14 +166,12 @@ m.لوحة_تحكم_الروم_المؤقت = Panel
 _play = m.بوت_الميوزك.تشغيل_مقطع
 _finished = m.بوت_الميوزك.عند_انتهاء_المقطع
 
-
 async def _play_item(self, gid, item, الطالب=None):
     state = self._state(gid)
     old, back = state.get("current"), state.pop("back", False)
     if old and not back and old.get("url") != item.get("url"):
         state["history"] = (state["history"] + [old])[-20:]
     await _play(self, gid, item, الطالب=الطالب)
-
 
 async def _auto(bot, gid):
     state = bot._state(gid)
@@ -200,7 +189,6 @@ async def _auto(bot, gid):
             return True
     return False
 
-
 async def _finished_item(self, gid, generation=None):
     state = self._state(gid)
     if generation is not None and state.get("play_generation") != generation:
@@ -210,14 +198,12 @@ async def _finished_item(self, gid, generation=None):
             return
     await _finished(self, gid, generation)
 
-
 m.بوت_الميوزك.تشغيل_مقطع = _play_item
 m.بوت_الميوزك.عند_انتهاء_المقطع = _finished_item
 
-# 4) only the parent manages rooms, and it stays in creator room 1
+# 4) only the parent manages rooms
 Bot = m.بوت_الميوزك
 _ready, _voice, _message = Bot.on_ready, Bot.on_voice_state_update, Bot.on_message
-
 
 async def _stay(bot):
     channel = bot.get_channel(m.معرف_كريت_روم_1)
@@ -232,7 +218,6 @@ async def _stay(bot):
     except Exception as exc:
         print("[PARENT JOIN FAILED]", repr(exc), flush=True)
 
-
 async def _loop(bot):
     while not bot.is_closed():
         await _stay(bot)
@@ -244,7 +229,6 @@ async def _loop(bot):
                     print("[REFRESH FAILED]", exc, flush=True)
         await asyncio.sleep(10)
 
-
 async def on_ready(self):
     if self.slot != 0:
         return await _ready(self)
@@ -252,16 +236,13 @@ async def on_ready(self):
     if getattr(self, "_room_loop", None) is None:
         self._room_loop = asyncio.create_task(_loop(self))
 
-
 async def on_voice_state_update(self, member, before, after):
     if self.slot == 0 and before.channel != after.channel:
         await _voice(self, member, before, after)
 
-
 async def on_message(self, message):
     if self.slot == 0:
         await _message(self, message)
-
 
 Bot.on_ready = on_ready
 Bot.on_voice_state_update = on_voice_state_update
@@ -271,5 +252,14 @@ try:
     import extra  # noqa: F401
 except Exception as exc:
     print("[EXTRA FAILED]", repr(exc), flush=True)
+
+# =====================================================================
+# استيراد التحسينات الإضافية (v2_patch) في النهاية
+# =====================================================================
+try:
+    import v2_patch  # noqa: F401
+    print("[V2 PATCH LOADED]", flush=True)
+except Exception as exc:
+    print("[V2 FAILED]", exc, flush=True)
 
 asyncio.run(m.run_sudanship_hub())
