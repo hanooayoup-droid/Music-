@@ -1,31 +1,20 @@
 import asyncio
-import contextlib
-import json
-import re
 import time
-import urllib.parse
-import urllib.request
 
 import discord
-import yt_dlp
 
 import music_bot as m
 
-print("[START] runner v2 (sudanship | Music)", flush=True)
+print("[START] runner", flush=True)
 
 try:
     import zakhrafa_fix  # noqa: F401
 except Exception as exc:
     print("[ZAKHRAFA FAILED]", exc, flush=True)
 
-REFRESH_SECONDS = 45
-AUTO_DELETE_EPHEMERAL_SEC = 7
-SEARCH_ENGINE_LABEL = "sudanship | Music"
-EMPTY_ROOM_GRACE_SEC = 1.5
+REFRESH = 120
 
-# ---------------------------------------------------------------------------
-# 1) Voice connect (safe for py-cord Connectable.connect)
-# ---------------------------------------------------------------------------
+# 1) voice connect
 _orig_connect = discord.abc.Connectable.connect
 
 
@@ -36,502 +25,251 @@ async def _connect(self, *args, **kwargs):
 
 discord.abc.Connectable.connect = _connect
 
-# ---------------------------------------------------------------------------
-# 2) Clean audio (anti-bass / anti-clipping / clear vocal & instrument path)
-# ---------------------------------------------------------------------------
-_orig_ffmpeg = discord.FFmpegPCMAudio
+# 2) one panel at a time per room
+_orig_update = m.مدير_هب_الميوزك.تحديث_لوحة_الروم_المؤقت
+_locks, _waiting, _last = {}, {}, {}
 
 
-def _clean_ffmpeg(
-    source,
-    *,
-    executable="ffmpeg",
-    pipe=False,
-    stderr=None,
-    before_options="",
-    options="",
-):
-    audio_filter = (
-        "highpass=f=45,lowpass=f=15800,"
-        "acompressor=threshold=-16dB:ratio=2.5:attack=15:release=180:makeup=1.5dB,"
-        "loudnorm=I=-16:TP=-1.5:LRA=11"
-    )
-    extra_opts = f'-af "{audio_filter}" -vn'
-    merged_opts = f"{options} {extra_opts}".strip()
-    return _orig_ffmpeg(
-        source,
-        executable=executable,
-        pipe=pipe,
-        stderr=stderr,
-        before_options=before_options,
-        options=merged_opts,
-    )
-
-
-discord.FFmpegPCMAudio = _clean_ffmpeg
-
-# ---------------------------------------------------------------------------
-# 3) Fast ephemeral response + auto-delete helper
-# ---------------------------------------------------------------------------
-async def reply_ephemeral_auto(
-    interaction: discord.Interaction,
-    content: str,
-    delay: int = AUTO_DELETE_EPHEMERAL_SEC,
-):
-    try:
-        if not interaction.response.is_done():
-            await interaction.response.send_message(content, ephemeral=True)
-        else:
-            await interaction.followup.send(content, ephemeral=True, wait=True)
-    except Exception:
-        return None
-
-    async def _delete_later():
-        await asyncio.sleep(delay)
-        with contextlib.suppress(Exception):
-            await interaction.delete_original_response()
-
-    asyncio.create_task(_delete_later())
-    return True
-
-
-# ---------------------------------------------------------------------------
-# 4) Guild-wide member cache & selector helpers (checkbox-style multi select)
-# ---------------------------------------------------------------------------
-async def ensure_guild_members(guild: discord.Guild | None) -> list[discord.Member]:
-    if not guild:
-        return []
-    if not guild.chunked or len(guild.members) <= 1:
-        with contextlib.suppress(Exception):
-            await guild.chunk(cache=True)
-    members = [mb for mb in guild.members if not mb.bot]
-    members.sort(key=lambda x: (x.display_name or x.name).lower())
-    return members[:25]
-
-
-class MemberSelectView(discord.ui.View):
-    def __init__(
-        self,
-        members: list[discord.Member],
-        placeholder: str,
-        on_pick,
-        max_values: int = 1,
-    ):
-        super().__init__(timeout=45)
-        self.on_pick = on_pick
-        options = [
-            discord.SelectOption(
-                label=(mb.display_name or mb.name)[:100],
-                value=str(mb.id),
-                description=f"@{mb.name}"[:100],
-            )
-            for mb in members[:25]
-        ]
-        select = discord.ui.Select(
-            placeholder=placeholder[:150],
-            min_values=1,
-            max_values=min(max_values, max(1, len(options))),
-            options=options or [discord.SelectOption(label="لا يوجد أعضاء", value="0")],
-        )
-        select.callback = self._callback
-        self.add_item(select)
-
-    async def _callback(self, interaction: discord.Interaction):
-        ids = [int(v) for v in interaction.data.get("values", []) if v != "0"]
-        await self.on_pick(interaction, ids)
-        with contextlib.suppress(Exception):
-            await interaction.edit_original_response(content="تم التنفيذ.", view=None)
-        await asyncio.sleep(2)
-        with contextlib.suppress(Exception):
-            await interaction.delete_original_response()
-
-
-# ---------------------------------------------------------------------------
-# 5) Multi-source search (Spotify oEmbed + YouTube + SoundCloud) with LRU cap
-# ---------------------------------------------------------------------------
-_SEARCH_CACHE: dict[str, tuple[float, list[dict]]] = {}
-_SEARCH_TTL = 900
-_SEARCH_MAX = 250
-
-
-def _resolve_spotify_query(query: str) -> str:
-    match = re.search(
-        r"open\.spotify\.com/(track|album|playlist)/([A-Za-z0-9]+)",
-        query,
-    )
-    if not match:
-        return query
-    try:
-        oembed_url = "https://open.spotify.com/oembed?url=" + urllib.parse.quote(
-            query, safe=""
-        )
-        req = urllib.request.Request(
-            oembed_url, headers={"User-Agent": "Mozilla/5.0"}
-        )
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            title = (data.get("title") or "").strip()
-            if title:
-                return title
-    except Exception:
-        pass
-    return query
-
-
-def _ytdlp_search(prefix: str, query: str, limit: int = 5) -> list[dict]:
-    opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": True,
-        "skip_download": True,
-        "socket_timeout": 8,
-    }
-    out = []
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(f"{prefix}{limit}:{query}", download=False)
-        for entry in (info or {}).get("entries") or []:
-            if not entry:
-                continue
-            url = entry.get("webpage_url") or entry.get("url")
-            if not url:
-                continue
-            thumbs = entry.get("thumbnails") or []
-            out.append({
-                "title": (entry.get("title") or "Untitled").strip(),
-                "url": url,
-                "thumbnail": entry.get("thumbnail")
-                or (thumbs[-1].get("url") if thumbs else None),
-                "duration": entry.get("duration"),
-                "uploader": (
-                    entry.get("uploader")
-                    or entry.get("channel")
-                    or SEARCH_ENGINE_LABEL
-                ).strip(),
-                "engine": SEARCH_ENGINE_LABEL,
-            })
-    except Exception as exc:
-        print("[SEARCH ERR]", prefix, str(exc)[:140], flush=True)
-    return out
-
-
-async def multi_search(query: str) -> list[dict]:
-    clean = _resolve_spotify_query((query or "").strip())
-    if not clean:
-        return []
-    key = clean.lower()
-    cached = _SEARCH_CACHE.get(key)
-    if cached and (time.monotonic() - cached[0]) < _SEARCH_TTL:
-        return [dict(x) for x in cached[1]]
-
-    loop = asyncio.get_running_loop()
-    executor = getattr(m, "منفذ_البحث", None)
-    tasks = [
-        loop.run_in_executor(executor, _ytdlp_search, "ytsearch", clean, 5),
-        loop.run_in_executor(executor, _ytdlp_search, "scsearch", clean, 5),
-    ]
-    results = []
-    seen = set()
-    for batch in await asyncio.gather(*tasks, return_exceptions=True):
-        if isinstance(batch, list):
-            for item in batch:
-                if item["url"] not in seen:
-                    seen.add(item["url"])
-                    results.append(item)
-    if results:
-        if len(_SEARCH_CACHE) >= _SEARCH_MAX:
-            oldest_key = min(_SEARCH_CACHE, key=lambda k: _SEARCH_CACHE[k][0])
-            _SEARCH_CACHE.pop(oldest_key, None)
-        _SEARCH_CACHE[key] = (time.monotonic(), [dict(x) for x in results[:12]])
-    return results[:12]
-
-
-# ---------------------------------------------------------------------------
-# 6) Profile refresh: reconnect bot so voice-list avatar/name updates
-# ---------------------------------------------------------------------------
-async def refresh_bot_in_voice(
-    bot: discord.Client,
-    guild: discord.Guild | None,
-    channel: discord.VoiceChannel | None,
-):
-    if not guild or not channel:
+async def _update(self, room_id, إجبار_الإرسال=False):
+    if room_id in _waiting:
+        _waiting[room_id] = _waiting[room_id] or إجبار_الإرسال
         return
-    vc = guild.voice_client
-    with contextlib.suppress(Exception):
-        if vc and vc.is_connected():
-            await vc.disconnect(force=True)
-            await asyncio.sleep(0.6)
-    with contextlib.suppress(Exception):
-        await channel.connect(reconnect=True)
+    _waiting[room_id] = إجبار_الإرسال
+    async with _locks.setdefault(room_id, asyncio.Lock()):
+        await asyncio.sleep(1)
+        force = _waiting.pop(room_id, False)
+        _last[room_id] = time.monotonic()
+        await _orig_update(self, room_id, force)
 
 
-# ---------------------------------------------------------------------------
-# 7) Ordered Panel View: Room controls on top, Music controls on bottom rows
-# ---------------------------------------------------------------------------
-ROOM_BUTTONS = [
-    ("rename", "✏", "تعديل الاسم"),
-    ("limit", "👥", "الحد"),
-    ("lock_toggle", "🔒", "قفل/فتح"),
-    ("hide_toggle", "🙈", "إخفاء/إظهار"),
-    ("chat_toggle", "💬", "الشات"),
+m.مدير_هب_الميوزك.تحديث_لوحة_الروم_المؤقت = _update
+
+# 3) emoji buttons (name in server, fallback)
+BUTTONS = [
+    ("play", "1_", "▶"), ("pause", "3_", "⏸"), ("stop", "2_", "⏹"),
+    ("prev", "11_", "⏮"), ("next", "10_", "⏭"),
+    ("loop", "loop", "🔁"), ("auto", "smartautoplay", "🔀"),
+    ("down", "10_low", "🔉"), ("up", "10raf", "🔊"), ("queue", "12_", "📜"),
+    ("rename", "rename", "✏"), ("limit", "limit", "👥"),
+    ("lock_toggle", "lock", "🔒"), ("hide_toggle", "hide", "🙈"),
+    ("chat_toggle", "lock_chat", "💬"),
+    ("mute", "mute_all", "🔇"), ("deafen", "unmute_all", "🎧"),
+    ("move", "invite", "📥"), ("kick", "clear_chat", "👢"), ("ban", "ban", "⛔"),
+    ("unban", "unban", "✅"), ("trust", "trust", "🤝"), ("untrust", "untrust", "➖"),
+    ("reset_avatar", "bot", "🤖"), ("delete_room", "exit", "🚪"),
 ]
-
-TRUST_BUTTONS = [
-    ("trust", "🤝", "ثقة"),
-    ("untrust", "➖", "سحب الثقة"),
-    ("kick", "👢", "طرد"),
-    ("ban", "⛔", "حظر"),
-    ("delete_room", "🚪", "حذف الروم"),
-]
-
-MUSIC_ROW_1 = [
-    ("play", "▶", SEARCH_ENGINE_LABEL),
-    ("pause", "⏸", "إيقاف مؤقت"),
-    ("stop", "⏹", "إيقاف"),
-    ("prev", "⏮", "السابق"),
-    ("next", "⏭", "التالي"),
-]
-
-MUSIC_ROW_2 = [
-    ("loop", "🔁", "تكرار"),
-    ("auto", "🔀", "تلقائي"),
-    ("down", "🔉", "خفض الصوت"),
-    ("up", "🔊", "رفع الصوت"),
-    ("queue", "📜", "القائمة"),
-]
+PLAYBACK = ("pause", "stop", "prev", "next", "loop", "auto", "down", "up", "queue")
 
 
-class OrderedPanelView(discord.ui.View):
-    def __init__(self, hub, room_id: int, السيرفر=None):
-        super().__init__(timeout=None)
-        self.hub = hub
-        self.room_id = room_id
-        self.guild = السيرفر
-        self._add_row(ROOM_BUTTONS, row=0)
-        self._add_row(TRUST_BUTTONS, row=1)
-        self._add_row(MUSIC_ROW_1, row=2)
-        self._add_row(MUSIC_ROW_2, row=3)
+def _emoji(hub, guild, name, fallback):
+    emojis = list(guild.emojis) if guild else []
+    bots = [hub.parent_bot] + [s.get("bot_ref") for s in hub.slots.values()]
+    for bot in bots:
+        if bot:
+            emojis += list(bot.emojis)
+    for emoji in emojis:
+        if emoji.name.lower() == name and emoji.available:
+            return emoji
+    return fallback
 
-    def _add_row(self, items, row: int):
-        for action, emoji, label in items:
-            btn = discord.ui.Button(
-                label=label,
-                emoji=emoji,
-                style=discord.ButtonStyle.secondary,
-                row=row,
-                custom_id=f"sd_panel:{self.room_id}:{action}",
-            )
-            btn.callback = self._make_cb(action)
-            self.add_item(btn)
 
-    def _make_cb(self, action: str):
-        async def callback(interaction: discord.Interaction):
-            data = self.hub.temp_rooms.get(self.room_id)
-            if not data or interaction.user.id != data.get("owner_id"):
-                await reply_ephemeral_auto(interaction, "لصاحب الروم فقط.")
-                return
+class _Choice:
+    def __init__(self, hub, room_id, value):
+        self.هب, self.معرف_الروم, self.values = hub, room_id, [value]
 
-            guild = interaction.guild or self.guild
-            if not guild:
-                await reply_ephemeral_auto(interaction, "تعذر تحديد السيرفر.")
-                return
 
-            if action in ("trust", "untrust", "kick", "ban"):
-                members = await ensure_guild_members(guild)
-                max_pick = len(members) if action in ("trust", "untrust") else 1
-
-                async def on_pick(sel_inter: discord.Interaction, ids: list[int]):
-                    room = guild.get_channel(self.room_id)
-                    if not isinstance(room, discord.VoiceChannel):
-                        return
-                    for uid in ids:
-                        target = guild.get_member(uid)
-                        if not target:
-                            continue
-                        if action == "trust":
-                            await room.set_permissions(target, connect=True, speak=True)
-                        elif action == "untrust":
-                            await room.set_permissions(target, overwrite=None)
-                        elif action == "kick":
-                            if target.voice and target.voice.channel == room:
-                                await target.move_to(None)
-                        elif action == "ban":
-                            await room.set_permissions(
-                                target, connect=False, view_channel=False
-                            )
-                            if target.voice and target.voice.channel == room:
-                                await target.move_to(None)
-                    await reply_ephemeral_auto(sel_inter, "تم التحديث.")
-
-                view = MemberSelectView(
-                    members,
-                    f"اختر أعضاء ({action})",
-                    on_pick,
-                    max_values=max_pick,
-                )
-                await interaction.response.send_message(
-                    "اختر من القائمة:", view=view, ephemeral=True
-                )
-                return
-
-            if action == "play":
-                modal = discord.ui.Modal(title=SEARCH_ENGINE_LABEL)
-                inp = discord.ui.InputText(
-                    label="اسم الأغنية أو رابط (Spotify / YT / SC)",
-                    required=True,
-                )
-                modal.add_item(inp)
-
-                async def on_submit(m_inter: discord.Interaction):
-                    q = inp.value.strip()
-                    await reply_ephemeral_auto(
-                        m_inter, f"جاري البحث عبر {SEARCH_ENGINE_LABEL}..."
-                    )
-                    items = await multi_search(q)
-                    if not items:
-                        await reply_ephemeral_auto(m_inter, "ما لقيت نتيجة.")
-                        return
-                    slot_bot = self.hub.slots.get(data["slot"], {}).get("bot_ref")
-                    if slot_bot:
-                        await slot_bot.تشغيل_مقطع(
-                            guild.id, items[0], الطالب=m_inter.user
-                        )
-
-                modal.callback = on_submit
-                await interaction.response.send_modal(modal)
-                return
-
-            slot_data = self.hub.slots.get(data["slot"], {})
-            bot = slot_data.get("bot_ref")
-            state = bot._state(guild.id) if bot else None
-            vc = guild.voice_client
-
-            if action == "pause" and vc:
-                if vc.is_paused():
-                    vc.resume()
-                elif vc.is_playing():
-                    vc.pause()
-            elif action == "stop" and state and vc:
-                state["stopped_manually"] = True
-                state["play_generation"] += 1
-                state["current"] = None
-                vc.stop()
-            elif action == "up" and state:
-                state["volume"] = min(1.0, round(state.get("volume", 0.7) + 0.1, 2))
-                if vc and vc.source:
-                    vc.source.volume = state["volume"]
-            elif action == "down" and state:
-                state["volume"] = max(0.0, round(state.get("volume", 0.7) - 0.1, 2))
-                if vc and vc.source:
-                    vc.source.volume = state["volume"]
-            elif action == "loop" and state:
-                state["loop"] = not state.get("loop", False)
-            elif action == "auto" and state:
-                state["autoplay"] = not state.get("autoplay", False)
-            elif action == "queue" and state:
-                names = [
-                    f"{i}. {x.get('title', '')[:50]}"
-                    for i, x in enumerate(state.get("queue", [])[:8], 1)
-                ]
-                await reply_ephemeral_auto(
-                    interaction, "\n".join(names) or "القائمة فاضية."
-                )
-                return
-            elif action == "delete_room":
-                await reply_ephemeral_auto(interaction, "جاري حذف الروم...")
-                await self.hub.حذف_روم_مؤقت(self.room_id)
-                return
+async def _playback(hub, room_id, action, interaction):
+    data = hub.temp_rooms.get(room_id)
+    if not data or interaction.user.id != data["owner_id"]:
+        await interaction.response.send_message("لصاحب الروم فقط.", ephemeral=True)
+        return
+    if not await m.تأجيل_آمن(interaction):
+        return
+    bot = hub.slots[data["slot"]]["bot_ref"]
+    gid = interaction.guild.id
+    state = bot._state(gid)
+    voice = interaction.guild.voice_client
+    text = "تم."
+    try:
+        if action == "pause":
+            if voice and voice.is_paused():
+                voice.resume()
+                text = "استمر التشغيل."
+            elif voice and voice.is_playing():
+                voice.pause()
+                text = "إيقاف مؤقت."
             else:
-                choice = type(
-                    "Choice",
-                    (),
-                    {"هب": self.hub, "معرف_الروم": self.room_id, "values": [action]},
-                )()
-                with contextlib.suppress(Exception):
-                    await m.قائمة_تحكم_الروم.callback(choice, interaction)
+                text = "ما في أغنية شغالة."
+        elif action == "stop":
+            state["stopped_manually"] = True
+            state["play_generation"] += 1
+            state["current"] = None
+            if voice:
+                voice.stop()
+        elif action == "next":
+            if state["queue"]:
+                await bot.تشغيل_مقطع(gid, state["queue"].pop(0))
+            elif not (state["autoplay"] and await _auto(bot, gid)):
+                text = "ما في أغنية بعدها."
+        elif action == "prev":
+            if state["history"]:
+                if state.get("current"):
+                    state["queue"].insert(0, state["current"])
+                state["back"] = True
+                await bot.تشغيل_مقطع(gid, state["history"].pop())
+            else:
+                text = "ما في أغنية قبلها."
+        elif action in ("loop", "auto"):
+            key = "loop" if action == "loop" else "autoplay"
+            state[key] = not state[key]
+            text = ("اشتغل " if state[key] else "اتقفل ") + ("التكرار." if action == "loop" else "التشغيل التلقائي.")
+        elif action in ("up", "down"):
+            step = 0.1 if action == "up" else -0.1
+            state["volume"] = round(min(1.0, max(0.0, state["volume"] + step)), 1)
+            if voice and voice.source:
+                voice.source.volume = state["volume"]
+            text = f"الصوت {int(state['volume'] * 100)}%"
+        elif action == "queue":
+            names = [f"{i}. {x['title'][:60]}" for i, x in enumerate(state["queue"][:10], 1)]
+            text = "\n".join(names) or "القائمة فاضية."
+    except Exception as exc:
+        print("[BUTTON FAILED]", action, exc, flush=True)
+        text = "حصل خطأ، شوف السجل."
+    await m.إرسال_متابعة_آمن(interaction, content=text, ephemeral=True)
 
-            await reply_ephemeral_auto(interaction, "تم.")
 
-        return callback
-
-
-m.لوحة_تحكم_الروم_المؤقت = OrderedPanelView
-
-# ---------------------------------------------------------------------------
-# 8) Fast empty-room cleanup by parent (Control) bot + per-room debounce
-# ---------------------------------------------------------------------------
-_orig_on_voice = m.بوت_الميوزك.on_voice_state_update
-_cleanup_tasks: dict[int, asyncio.Task] = {}
-
-
-async def fast_on_voice_state_update(
-    self,
-    member: discord.Member,
-    before: discord.VoiceState,
-    after: discord.VoiceState,
-):
-    if getattr(self, "slot", 0) != 0:
-        return
-    await _orig_on_voice(self, member, before, after)
-
-    ch = before.channel
-    if ch and ch.id in self.hub.temp_rooms:
-        humans = [mb for mb in ch.members if not mb.bot]
-        if not humans:
-            old_task = _cleanup_tasks.get(ch.id)
-            if old_task and not old_task.done():
-                old_task.cancel()
-
-            async def _delayed_delete(room_id: int, guild: discord.Guild):
-                try:
-                    await asyncio.sleep(EMPTY_ROOM_GRACE_SEC)
-                    fresh_ch = guild.get_channel(room_id)
-                    if fresh_ch and not [
-                        mb for mb in fresh_ch.members if not mb.bot
-                    ]:
-                        with contextlib.suppress(Exception):
-                            await self.hub.حذف_روم_مؤقت(room_id)
-                except asyncio.CancelledError:
-                    return
-                finally:
-                    _cleanup_tasks.pop(room_id, None)
-
-            _cleanup_tasks[ch.id] = asyncio.create_task(
-                _delayed_delete(ch.id, member.guild)
+class Panel(discord.ui.View):
+    def __init__(self, hub, room_id, السيرفر=None):
+        super().__init__(timeout=None)
+        self.hub, self.room_id = hub, room_id
+        for i, (action, name, fallback) in enumerate(BUTTONS):
+            button = discord.ui.Button(
+                emoji=_emoji(hub, السيرفر, name, fallback),
+                style=discord.ButtonStyle.secondary,
+                row=i // 5,
             )
+            button.callback = self._action(action)
+            self.add_item(button)
+
+    def _action(self, action):
+        async def run(interaction):
+            if action == "play":
+                await _old_panel._تشغيل(_Play(self.hub, self.room_id), interaction)
+            elif action in PLAYBACK:
+                await _playback(self.hub, self.room_id, action, interaction)
+            else:
+                choice = _Choice(self.hub, self.room_id, action)
+                await m.قائمة_تحكم_الروم.callback(choice, interaction)
+        return run
 
 
-m.بوت_الميوزك.on_voice_state_update = fast_on_voice_state_update
-
-# ---------------------------------------------------------------------------
-# 9) Parent stays in creator room 1 & lightweight periodic panel refresh
-# ---------------------------------------------------------------------------
-_orig_ready = m.بوت_الميوزك.on_ready
-_last_refresh: dict[int, float] = {}
+class _Play:
+    def __init__(self, hub, room_id):
+        self.هب, self.معرف_الروم = hub, room_id
 
 
-async def _parent_loop(bot):
+_old_panel = m.لوحة_تحكم_الروم_المؤقت
+m.لوحة_تحكم_الروم_المؤقت = Panel
+
+# history and autoplay
+_play = m.بوت_الميوزك.تشغيل_مقطع
+_finished = m.بوت_الميوزك.عند_انتهاء_المقطع
+
+
+async def _play_item(self, gid, item, الطالب=None):
+    state = self._state(gid)
+    old, back = state.get("current"), state.pop("back", False)
+    if old and not back and old.get("url") != item.get("url"):
+        state["history"] = (state["history"] + [old])[-20:]
+    await _play(self, gid, item, الطالب=الطالب)
+
+
+async def _auto(bot, gid):
+    state = bot._state(gid)
+    now = state.get("current")
+    if not now:
+        return False
+    query = now.get("uploader")
+    if not query or query == "غير معروف":
+        query = now.get("title")
+    found = await asyncio.get_running_loop().run_in_executor(m.منفذ_البحث, m.البحث_عن_مقطع, query)
+    used = {x.get("url") for x in state["history"] + [now]}
+    for item in found:
+        if item["url"] not in used:
+            await bot.تشغيل_مقطع(gid, item)
+            return True
+    return False
+
+
+async def _finished_item(self, gid, generation=None):
+    state = self._state(gid)
+    if generation is not None and state.get("play_generation") != generation:
+        return
+    if state["autoplay"] and not state["loop"] and not state["queue"] and not state["stopped_manually"]:
+        if await _auto(self, gid):
+            return
+    await _finished(self, gid, generation)
+
+
+m.بوت_الميوزك.تشغيل_مقطع = _play_item
+m.بوت_الميوزك.عند_انتهاء_المقطع = _finished_item
+
+# 4) only the parent manages rooms, and it stays in creator room 1
+Bot = m.بوت_الميوزك
+_ready, _voice, _message = Bot.on_ready, Bot.on_voice_state_update, Bot.on_message
+
+
+async def _stay(bot):
+    channel = bot.get_channel(m.معرف_كريت_روم_1)
+    if channel is None:
+        print("[PARENT] creator room 1 not found", flush=True)
+        return
+    voice = channel.guild.voice_client
+    if voice and voice.is_connected():
+        return
+    try:
+        await bot.connect_vc(channel.guild, channel)
+    except Exception as exc:
+        print("[PARENT JOIN FAILED]", repr(exc), flush=True)
+
+
+async def _loop(bot):
     while not bot.is_closed():
-        creator = bot.get_channel(m.معرف_كريت_روم_1)
-        if creator and not creator.guild.voice_client:
-            with contextlib.suppress(Exception):
-                await bot.connect_vc(creator.guild, creator)
+        await _stay(bot)
         for room_id in list(bot.hub.temp_rooms):
-            if time.monotonic() - _last_refresh.get(room_id, 0) >= REFRESH_SECONDS:
-                _last_refresh[room_id] = time.monotonic()
-                with contextlib.suppress(Exception):
+            if time.monotonic() - _last.get(room_id, 0) >= REFRESH:
+                try:
                     await bot.hub.تحديث_لوحة_الروم_المؤقت(room_id)
+                except Exception as exc:
+                    print("[REFRESH FAILED]", exc, flush=True)
         await asyncio.sleep(10)
 
 
-async def patched_on_ready(self):
-    if getattr(self, "slot", 0) != 0:
-        return await _orig_ready(self)
-    print(f"[CONTROL READY] {self.user}", flush=True)
-    if getattr(self, "_ctrl_loop", None) is None:
-        self._ctrl_loop = asyncio.create_task(_parent_loop(self))
+async def on_ready(self):
+    if self.slot != 0:
+        return await _ready(self)
+    print(f"[PARENT READY] {self.user}", flush=True)
+    if getattr(self, "_room_loop", None) is None:
+        self._room_loop = asyncio.create_task(_loop(self))
 
 
-m.بوت_الميوزك.on_ready = patched_on_ready
+async def on_voice_state_update(self, member, before, after):
+    if self.slot == 0 and before.channel != after.channel:
+        await _voice(self, member, before, after)
+
+
+async def on_message(self, message):
+    if self.slot == 0:
+        await _message(self, message)
+
+
+Bot.on_ready = on_ready
+Bot.on_voice_state_update = on_voice_state_update
+Bot.on_message = on_message
+
+try:
+    import extra  # noqa: F401
+except Exception as exc:
+    print("[EXTRA FAILED]", repr(exc), flush=True)
 
 asyncio.run(m.run_sudanship_hub())
