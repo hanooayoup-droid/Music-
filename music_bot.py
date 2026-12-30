@@ -61,7 +61,7 @@ CARD_TTL = 4.0
 الهبات_حسب_السيرفر: dict = {}
 
 # =====================================================================
-# أسماء الإيموجيات — مطابقة لأسماء إيموجيات السيرفر
+# أسماء الإيموجيات
 # =====================================================================
 أسماء_الإيموجيات = {
     "play": "1_", "pause": "3_", "stop": "2_", "prev": "11_", "next": "10_",
@@ -107,7 +107,6 @@ async def تأجيل_آمن(التفاعل, مخفي=True):
         raise
 
 async def إرسال_متابعة_آمن(التفاعل, **الوسائط):
-    """رسائل تختفي تلقائياً — لا تزعج الشات"""
     الوسائط.setdefault("ephemeral", True)
     الوسائط.setdefault("delete_after", 5)
     try:
@@ -254,7 +253,7 @@ def حالة_لاعب_جديدة():
         "stopped_manually": False, "switching_track": False, "play_generation": 0,
         "play_lock": None, "panel_lock": None, "started_at": 0.0, "back": False,
         "panel_message": None, "panel_voice_channel_id": None, "ticker_task": None,
-        "summon_grace_until": 0.0,
+        "summon_grace_until": 0.0, "panel_retries": 0,
     }
 
 # =====================================================================
@@ -367,7 +366,7 @@ def resolve_stream(url):
 استخراج_رابط_البث = resolve_stream
 
 # =====================================================================
-# بناء البطاقة — الصورة أولاً (بدون voice_clients)
+# بناء البطاقة
 # =====================================================================
 def بناء_لوحة_تحكم_الروم(الغرفة: discord.VoiceChannel) -> bytes | None:
     if not متوفر_PIL:
@@ -616,7 +615,6 @@ class قائمة_تحكم_الروم(discord.ui.Select):
             discord.SelectOption(label="رفع حظر", value="unban"),
             discord.SelectOption(label="إضافة ثقة", value="trust"),
             discord.SelectOption(label="إزالة ثقة", value="untrust"),
-            discord.SelectOption(label="إعادة صورة البوت", value="reset_avatar"),
             discord.SelectOption(label="حذف الروم", value="delete_room"),
         ])
 
@@ -651,9 +649,6 @@ class قائمة_تحكم_الروم(discord.ui.Select):
             await الروم.set_permissions(التفاعل.guild.default_role, send_messages=not بيانات["chat_locked"])
             await التفاعل.response.send_message(f"تم {'قفل' if بيانات['chat_locked'] else 'فتح'} الشات.",
                                                 ephemeral=True, delete_after=5); return
-        if ا == "reset_avatar":
-            await self.هب.استعادة_هوية_البوت_الأصلية(بيانات["slot"])
-            await التفاعل.response.send_message("تمت الاستعادة.", ephemeral=True, delete_after=5); return
         if ا == "delete_room":
             await التفاعل.response.send_message("حذف...", ephemeral=True, delete_after=5)
             await self.هب.حذف_روم_مؤقت(self.معرف_الروم); return
@@ -667,6 +662,48 @@ class قائمة_تحكم_الروم(discord.ui.Select):
         v = discord.ui.View(timeout=120)
         v.add_item(قائمة_أعضاء_محددة(self.هب, self.معرف_الروم, ا, pool))
         await التفاعل.followup.send("اختر العضو:", view=v, ephemeral=True)
+
+# =====================================================================
+# الكلاس الأصلي (يُستخدم فقط لـ _تشغيل/_تخطي/_إيقاف — runner يستبدله)
+# =====================================================================
+class لوحة_تحكم_الروم_المؤقت(discord.ui.View):
+    def __init__(self, هب, rid, السيرفر=None):
+        super().__init__(timeout=None)
+        self.هب, self.معرف_الروم = هب, rid
+
+    async def _تشغيل(self, التفاعل):
+        بيانات = self.هب.temp_rooms.get(self.معرف_الروم)
+        if not بيانات or التفاعل.user.id != بيانات["owner_id"]:
+            await التفاعل.response.send_message("لصاحب الروم فقط.", ephemeral=True, delete_after=5)
+            return
+        await التفاعل.response.send_modal(نافذة_تشغيل_مقطع(self.هب, self.معرف_الروم))
+
+    async def _تخطي(self, التفاعل):
+        بيانات = self.هب.temp_rooms.get(self.معرف_الروم)
+        if not بيانات or التفاعل.user.id != بيانات["owner_id"]:
+            await التفاعل.response.send_message("لصاحب الروم فقط.", ephemeral=True, delete_after=5)
+            return
+        صوت = التفاعل.guild.voice_client if التفاعل.guild else None
+        if صوت and (صوت.is_playing() or صوت.is_paused()):
+            صوت.stop()
+            await التفاعل.response.send_message("تم التخطي.", ephemeral=True, delete_after=5)
+        else:
+            await التفاعل.response.send_message("ما في أغنية.", ephemeral=True, delete_after=5)
+
+    async def _إيقاف(self, التفاعل):
+        بيانات = self.هب.temp_rooms.get(self.معرف_الروم)
+        if not بيانات or التفاعل.user.id != بيانات["owner_id"]:
+            await التفاعل.response.send_message("لصاحب الروم فقط.", ephemeral=True, delete_after=5)
+            return
+        bot = self.هب.slots.get(بيانات["slot"], {}).get("bot_ref")
+        if isinstance(bot, بوت_الميوزك) and التفاعل.guild:
+            ح = bot._state(التفاعل.guild.id)
+            ح["stopped_manually"] = True
+            ح["play_generation"] += 1
+            صوت = التفاعل.guild.voice_client
+            if صوت and (صوت.is_playing() or صوت.is_paused()):
+                صوت.stop()
+        await التفاعل.response.send_message("تم الإيقاف.", ephemeral=True, delete_after=5)
 
 # =====================================================================
 # بوت الميوزك
@@ -723,15 +760,13 @@ class بوت_الميوزك(commands.Bot):
                 continue
             بشر = [م for م in الروم.members if not م.bot]
             if not بشر:
-                # ====== فارغ: البوت الفرعي يغادر خلال ثانية ثم حذف ======
-                async def _حذف(rid=rid, gid=بيانات.get("guild_id")):
+                async def _حذف(rid=rid):
                     await asyncio.sleep(1)
                     room2 = self.get_channel(rid)
                     if room2 and isinstance(room2, discord.VoiceChannel) and not [m for m in room2.members if not m.bot]:
                         await هب.حذف_روم_مؤقت(rid)
                 asyncio.create_task(_حذف())
             else:
-                # ====== فيه ناس: نقل ملكية فقط، اللوحة لا تُلمَس ======
                 if بيانات["owner_id"] not in {م.id for م in بشر}:
                     asyncio.create_task(هب.نقل_ملكية_الروم_المؤقت(rid))
 
@@ -949,19 +984,22 @@ class مدير_هب_الميوزك:
                 bot.user.display_avatar.with_format("png").with_size(256).url)
 
     async def تطبيق_هوية_العضو_على_البوت(self, slot, member, client):
+        """nickname فقط داخل السيرفر (بلا حدود rate limit) + صورة"""
         bot = self.slots.get(slot, {}).get("bot_ref")
         if not bot:
             return "بدون بوت"
-        try:
-            await bot.user.edit(username=member.display_name[:32])
-        except Exception as e:
-            print("[NAME FAILED]", repr(e), flush=True)
+        for guild in bot.guilds:
+            try:
+                await guild.me.edit(nick=member.display_name[:32])
+                break
+            except Exception as e:
+                print("[NICK FAILED]", guild.name, repr(e), flush=True)
         try:
             url = member.display_avatar.with_format("png").with_size(256).url
             data = await asyncio.to_thread(_تحميل_بايتات, url)
             if data:
                 await asyncio.wait_for(bot.user.edit(avatar=data), 10)
-                return "تم البروفايل"
+                return "تم"
         except Exception as e:
             print("[AVATAR FAILED]", repr(e), flush=True)
         return "اسم فقط"
@@ -971,6 +1009,11 @@ class مدير_هب_الميوزك:
         bot = info.get("bot_ref") if info else None
         if not bot:
             return
+        for guild in bot.guilds:
+            try:
+                await guild.me.edit(nick=None)
+            except Exception:
+                pass
         data = info.get("default_avatar_bytes")
         if data:
             try:
@@ -999,7 +1042,6 @@ class مدير_هب_الميوزك:
             member: discord.PermissionOverwrite(manage_channels=True, manage_roles=True),
         }
         try:
-            # ====== اسم الروم = اسم العضو فقط (بدون كلمة "روم") ======
             الروم = await member.guild.create_voice_channel(
                 name=_تطبيع_النص(member.display_name, "مؤقت")[:20],
                 category=category, overwrites=overwrites,
@@ -1015,7 +1057,7 @@ class مدير_هب_الميوزك:
             "owner_id": member.id, "slot": خانة, "guild_id": member.guild.id,
             "locked": False, "hidden": False, "chat_locked": False, "panel_enabled": True,
             "banned_ids": set(), "trusted_ids": set(), "panel_message": None,
-            "extra_message": None, "born": time.monotonic(),
+            "extra_message": None, "born": time.monotonic(), "panel_retries": 0,
         }
         bot_ref = self.slots[خانة]["bot_ref"]
         try:
@@ -1027,17 +1069,12 @@ class مدير_هب_الميوزك:
                 if mine and mine.voice_client:
                     await mine.voice_client.disconnect(force=True)
                 await asyncio.sleep(2)
-                if self.get_channel_safe(member.guild.id, الروم.id):
-                    await bot_ref.summon(member.guild, الروم)
+                await bot_ref.summon(member.guild, الروم)
             except Exception:
                 pass
-        # الهوية في الخلفية حتى لا تحجب الاستجابة
         asyncio.create_task(self.تطبيق_هوية_العضو_على_البوت(خانة, member, client))
+        # ====== إرسال اللوحة داخل الروم فور دخول البوت ======
         await self.تحديث_لوحة_الروم_المؤقت(الروم.id, إجبار_الإرسال=True)
-
-    def get_channel_safe(self, gid, cid):
-        ch = self.parent_bot.get_channel(cid) if self.parent_bot else None
-        return ch if isinstance(ch, discord.VoiceChannel) else None
 
     async def حذف_روم_مؤقت(self, rid):
         بيانات = self.temp_rooms.pop(rid, None)
@@ -1045,7 +1082,6 @@ class مدير_هب_الميوزك:
             return
         gid = بيانات.get("guild_id")
         bot = self.slots.get(بيانات["slot"], {}).get("bot_ref")
-        # ====== البوت الفرعي يغادر طوالي (خلال ثانية) ======
         if bot and gid:
             try:
                 await bot.leave_guild(gid)
@@ -1077,15 +1113,29 @@ class مدير_هب_الميوزك:
         بشر = [م for م in channel.members if not م.bot]
         if بشر:
             بيانات["owner_id"] = بشر[0].id
-            # ====== لا نحدّث اللوحة هنا (نتركها كما هي) ======
 
     async def تحديث_لوحة_الروم_المؤقت(self, rid, إجبار_الإرسال=False):
         بيانات = self.temp_rooms.get(rid)
         if not بيانات:
             return
-        channel = self.parent_bot.get_channel(rid) if self.parent_bot else None
+        # ====== اللوحة تُرسل داخل شات الروم نفسه، بواسطة بوت الروم ======
+        channel = None
+        bot_ref = self.slots.get(بيانات["slot"], {}).get("bot_ref")
+        for cand in (bot_ref, self.parent_bot):
+            if cand is None:
+                continue
+            ch = cand.get_channel(rid)
+            if ch is not None:
+                channel = ch
+                break
+        if channel is None and self.parent_bot is not None:
+            try:
+                channel = await self.parent_bot.fetch_channel(rid)
+            except Exception:
+                return
         if not isinstance(channel, discord.VoiceChannel):
             return
+
         card = await asyncio.to_thread(بناء_لوحة_تحكم_الروم, channel)
         view = لوحة_تحكم_الروم_المؤقت(self, rid, channel.guild)
         msg = بيانات.get("panel_message")
@@ -1104,22 +1154,23 @@ class مدير_هب_الميوزك:
             except Exception:
                 pass
             بيانات["panel_message"] = None
-        قناة = self.panel_channel
-        if not قناة:
-            for ch in channel.guild.text_channels:
-                if "music" in ch.name.lower() or "control" in ch.name.lower():
-                    قناة = ch
-                    break
-        if not قناة:
-            return
         try:
             if card:
-                m2 = await قناة.send(file=discord.File(io.BytesIO(card), filename="card.png"), view=view)
+                m2 = await channel.send(file=discord.File(io.BytesIO(card), filename="card.png"), view=view)
             else:
-                m2 = await قناة.send(view=view)
+                m2 = await channel.send(view=view)
             بيانات["panel_message"] = m2
+            بيانات["panel_retries"] = 0
         except Exception as e:
             print("[PANEL SEND ERROR]", e, flush=True)
+            # ====== شات الروم قد يتأخر ثوانٍ في الظهور: إعادة محاولة ======
+            if بيانات.get("panel_retries", 0) < 3:
+                async def _retry():
+                    await asyncio.sleep(2)
+                    if rid in self.temp_rooms:
+                        self.temp_rooms[rid]["panel_retries"] = self.temp_rooms[rid].get("panel_retries", 0) + 1
+                        await self.تحديث_لوحة_الروم_المؤقت(rid, إجبار_الإرسال=True)
+                asyncio.create_task(_retry())
 
     async def إرسال_لوق_الميوزك(self, guild, element, slot, vname, الطالب):
         cid = _قناة_لوق_الميوزك(guild.id)
@@ -1147,36 +1198,6 @@ class مدير_هب_الميوزك:
             await self.panel_channel.send("✅ لوحة التحكم مفعّلة.")
         except Exception:
             pass
-
-# =====================================================================
-# لوحة الأزرار — الصورة أولاً ثم الأزرار مرتبة (أغاني ثم روم)
-# =====================================================================
-class لوحة_تحكم_الروم_المؤقت(discord.ui.View):
-    def __init__(self, هب, rid, السيرفر=None):
-        super().__init__(timeout=None)
-        self.هب, self.معرف_الروم = هب, rid
-        # أزرار الأغاني: صف 0 و 1
-        music = [("play", "▶"), ("pause", "⏸"), ("stop", "⏹"), ("prev", "⏮"), ("next", "⏭"),
-                 ("loop", "🔁"), ("auto", "🔀"), ("down", "🔉"), ("up", "🔊"), ("queue", "📜")]
-        # أزرار الروم: صف 2 و 3 و 4
-        room = [("rename", "✏"), ("limit", "👥"), ("lock", "🔒"), ("hide", "🙈"), ("lock_chat", "💬"),
-                ("mute", "🔇"), ("deafen", "🎧"), ("move", "📥"), ("kick", "👢"), ("ban", "⛔"),
-                ("trust", "🤝"), ("sleep", "🌙"), ("info", "ℹ"), ("delete_room", "🚪")]
-        all_btns = [(a, a, f) for a, f in music] + [(a, a, f) for a, f in room]
-        for i, (action, key, fb) in enumerate(all_btns):
-            btn = discord.ui.Button(emoji=jلب_إيموجي_السيرفر(السيرفر, key) or fb,
-                                    style=discord.ButtonStyle.secondary, row=i // 5)
-            btn.callback = self._mk(action)
-            self.add_item(btn)
-        self.add_item(قائمة_تحكم_الروم(هب, rid, السيرفر=السيرفر))
-
-    def _mk(self, action):
-        async def run(inter):
-            await self.هب.تعامل_مع_زر(action, self.معرف_الروم, inter)
-        return run
-
-    async def تعامل_مع_زر(self, action, rid, inter):
-        pass
 
 # =====================================================================
 # التشغيل
