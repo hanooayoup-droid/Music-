@@ -445,6 +445,9 @@ def البحث_عن_مقطع(الاستعلام: str, المحرك_المفضل:
     return النتائج_النهائية
 
 
+media_search = البحث_عن_مقطع
+
+
 def استخراج_رابط_البث(الرابط: str) -> str:
     if _هل_رابط_صوتي_مباشر(الرابط):
         return الرابط
@@ -463,6 +466,9 @@ def استخراج_رابط_البث(الرابط: str) -> str:
     return العملية.stdout.strip().splitlines()[0]
 
 
+extract_stream_url = استخراج_رابط_البث
+
+
 def تنسيق_الوقت(الثواني) -> str:
     if not الثواني:
         return "00:00"
@@ -473,6 +479,9 @@ def تنسيق_الوقت(الثواني) -> str:
     if الساعات > 0:
         return f"{الساعات}:{الدقائق:02d}:{الثواني_المتبقية:02d}"
     return f"{الدقائق:02d}:{الثواني_المتبقية:02d}"
+
+
+format_duration = تنسيق_الوقت
 
 
 def _تحميل_بايتات(الرابط: str) -> bytes | None:
@@ -909,7 +918,7 @@ class مدير_هب_الميوزك:
             return
         خانة_بيانات = self.slots[الخانة]
         خانة_بيانات["default_username"] = البوت.user.name
-        if خانه_بيانات.get("default_avatar_bytes") is None:
+        if خانة_بيانات.get("default_avatar_bytes") is None:
             رابط = البوت.user.display_avatar.with_format("png").with_size(256).url
             البيانات = await asyncio.get_running_loop().run_in_executor(منفذ_البحث, _تحميل_بايتات, رابط)
             if البيانات:
