@@ -5,6 +5,8 @@ import discord
 
 import music_bot as m
 
+print("[START] runner", flush=True)
+
 try:
     import zakhrafa_fix  # noqa: F401
 except Exception as exc:
@@ -200,4 +202,69 @@ async def _auto(bot, gid):
 
 
 async def _finished_item(self, gid, generation=None):
-    state = self._s
+    state = self._state(gid)
+    if generation is not None and state.get("play_generation") != generation:
+        return
+    if state["autoplay"] and not state["loop"] and not state["queue"] and not state["stopped_manually"]:
+        if await _auto(self, gid):
+            return
+    await _finished(self, gid, generation)
+
+
+m.بوت_الميوزك.تشغيل_مقطع = _play_item
+m.بوت_الميوزك.عند_انتهاء_المقطع = _finished_item
+
+# 4) only the parent manages rooms, and it stays in creator room 1
+Bot = m.بوت_الميوزك
+_ready, _voice, _message = Bot.on_ready, Bot.on_voice_state_update, Bot.on_message
+
+
+async def _stay(bot):
+    channel = bot.get_channel(m.معرف_كريت_روم_1)
+    if channel is None:
+        print("[PARENT] creator room 1 not found", flush=True)
+        return
+    voice = channel.guild.voice_client
+    if voice and voice.is_connected():
+        return
+    try:
+        await bot.connect_vc(channel.guild, channel)
+    except Exception as exc:
+        print("[PARENT JOIN FAILED]", exc, flush=True)
+
+
+async def _loop(bot):
+    while not bot.is_closed():
+        await _stay(bot)
+        for room_id in list(bot.hub.temp_rooms):
+            if time.monotonic() - _last.get(room_id, 0) >= REFRESH:
+                try:
+                    await bot.hub.تحديث_لوحة_الروم_المؤقت(room_id)
+                except Exception as exc:
+                    print("[REFRESH FAILED]", exc, flush=True)
+        await asyncio.sleep(10)
+
+
+async def on_ready(self):
+    if self.slot != 0:
+        return await _ready(self)
+    print(f"[PARENT READY] {self.user}", flush=True)
+    if getattr(self, "_room_loop", None) is None:
+        self._room_loop = asyncio.create_task(_loop(self))
+
+
+async def on_voice_state_update(self, member, before, after):
+    if self.slot == 0 and before.channel != after.channel:
+        await _voice(self, member, before, after)
+
+
+async def on_message(self, message):
+    if self.slot == 0:
+        await _message(self, message)
+
+
+Bot.on_ready = on_ready
+Bot.on_voice_state_update = on_voice_state_update
+Bot.on_message = on_message
+
+asyncio.run(m.run_sudanship_hub())
