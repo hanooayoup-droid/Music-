@@ -8,9 +8,11 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 
 import yt_dlp
+
+from debuglog import report
 
 POOL = ThreadPoolExecutor(max_workers=6)       # jobs started by the bot
 _ENGINES = ThreadPoolExecutor(max_workers=6)   # parallel engines inside one search
@@ -21,6 +23,21 @@ LONG_OK = ("quran", "surah", "recitation", "قرآن", "قران", "سورة", "
 DIRECT = (".mp3", ".ogg", ".wav", ".m3u8", ".aac", ".flac", ".opus")
 _search_cache, _stream_cache = {}, {}
 _token = [None, 0.0]
+_yt_blocked = [0.0]      # لحد متين نتجاوز يوتيوب بعد ما يحجبنا
+
+
+def yt_blocked():
+    return time.monotonic() < _yt_blocked[0]
+
+
+def _is_youtube(url):
+    host = urllib.parse.urlparse(url or "").netloc.lower()
+    return "youtube.com" in host or "youtu.be" in host
+
+
+def _note_block(exc):
+    if "sign in to confirm" in str(exc).lower():
+        _yt_blocked[0] = time.monotonic() + 600
 
 
 def _cookie_file():
@@ -73,7 +90,7 @@ def _engine(source, query, long_ok, limit=10):
         with _ydl(extract_flat=True) as ydl:
             data = ydl.extract_info(f"{prefix}{limit}:{query}", download=False)
     except Exception as exc:
-        print("[SEARCH FAILED]", source, str(exc)[:200], flush=True)
+        report(f"البحث ({source})", str(exc))
         return []
     found = []
     for item in (data or {}).get("entries") or []:
@@ -111,7 +128,7 @@ def _spotify(path):
         with urllib.request.urlopen(request, timeout=5) as response:
             return json.load(response)
     except Exception as exc:
-        print("[SPOTIFY FAILED]", exc, flush=True)
+        report("سبوتيفاي", exc)
         return None
 
 
@@ -149,7 +166,16 @@ def _from_link(url):
         with _ydl() as ydl:
             return [_track(ydl.extract_info(url, download=False), "link", url)]
     except Exception as exc:
-        print("[LINK FAILED]", str(exc)[:200], flush=True)
+        _note_block(exc)
+        report("فتح الرابط", str(exc))
+        if _is_youtube(url):          # نجيب العنوان ونشغلها من ساوند كلاود
+            try:
+                link = "https://www.youtube.com/oembed?format=json&url=" + urllib.parse.quote(url, safe="")
+                with urllib.request.urlopen(link, timeout=5) as response:
+                    title = json.load(response).get("title", "")
+                return _engine("sc", _clean(title), True, 5)[:1] if title else []
+            except Exception as error:
+                report("عنوان يوتيوب", error)
         return []
 
 
@@ -166,15 +192,21 @@ def search(query):
     if hit and time.monotonic() - hit[0] < 300:
         return [dict(x) for x in hit[1]]
     long_ok = any(word in key for word in LONG_OK)
-    spotify = _ENGINES.submit(_spotify_search, query)
-    youtube = _ENGINES.submit(_engine, "yt", query, long_ok)
-    cloud = _ENGINES.submit(_engine, "sc", query, long_ok)
-    results = spotify.result()[:4]
-    youtube, cloud = youtube.result(), cloud.result()
-    for i in range(10):
-        results += [group[i] for group in (youtube, cloud) if i < len(group)]
+    jobs = {"sp": _ENGINES.submit(_spotify_search, query),
+            "yt": _ENGINES.submit(_engine, "yt", query, long_ok, 8),
+            "sc": _ENGINES.submit(_engine, "sc", query, long_ok, 8)}
+    # ما ننتظر المصدر البطيء: بعد 3.5 ثانية نعرض الوصل
+    done, _ = wait(jobs.values(), timeout=3.5)
+    if not any(job.result() for job in done):
+        done, _ = wait(jobs.values(), timeout=12)
+    got = {name: (job.result() if job in done else []) for name, job in jobs.items()}
+    complete = len(done) == len(jobs)
+    order = ("sc", "yt") if yt_blocked() else ("yt", "sc")
+    results = got["sp"][:4]
+    for i in range(8):
+        results += [got[n][i] for n in order if i < len(got[n])]
     results = results[:24]
-    if results:
+    if results and complete:
         if len(_search_cache) > 200:
             _search_cache.clear()
         _search_cache[key] = (time.monotonic(), [dict(x) for x in results])
@@ -200,24 +232,41 @@ def _extract(url):
     return stream, agent
 
 
+def _clean(title):
+    title = re.sub(r"\([^)]*\)|\[[^\]]*\]|\.(m4a|mp3)\b", " ", title)
+    title = re.sub(r"(?i)official|music video|audio|lyrics|[|]", " ", title)
+    return " ".join(title.split())[:90]
+
+
 def resolve(track):
     """Return (track, stream_url, user_agent). If one source refuses, try others."""
-    if track["url"]:
+    url = track["url"]
+    if url and not (yt_blocked() and _is_youtube(url)):
         try:
-            return (track, *_extract(track["url"]))
+            return (track, *_extract(url))
         except Exception as exc:
-            print("[SOURCE FAILED]", str(exc)[:200], flush=True)
+            _note_block(exc)
+            report("مصدر الأغنية", str(exc))
     artist = "" if track["uploader"] == "غير معروف" else track["uploader"]
-    query = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", f"{artist} {track['title']}")
-    query = " ".join(query.split())[:90]
+    title = _clean(track["title"])
+    queries = list(dict.fromkeys([_clean(f"{artist} {title}"), title]))
     for source in ("yt", "sc"):
-        for other in _engine(source, query, True, 5)[:3]:
-            try:
-                stream, agent = _extract(other["url"])
-            except Exception:
-                continue
-            merged = {**track, "url": other["url"],
-                      "duration": other["duration"] or track["duration"],
-                      "thumbnail": track["thumbnail"] or other["thumbnail"]}
-            return merged, stream, agent
-    raise RuntimeError("المصدر رفض، وما لقيت نسخة شغالة.")
+        for query in queries:
+            if source == "yt" and yt_blocked():
+                break
+            for other in _engine(source, query, True, 5)[:3]:
+                if other["duration"] and other["duration"] < 45:
+                    continue          # مقطع تجريبي
+                try:
+                    stream, agent = _extract(other["url"])
+                except Exception as exc:
+                    _note_block(exc)
+                    if source == "yt" and yt_blocked():
+                        break
+                    continue
+                merged = {**track, "url": other["url"],
+                          "duration": other["duration"] or track["duration"],
+                          "thumbnail": track["thumbnail"] or other["thumbnail"]}
+                return merged, stream, agent
+    raise RuntimeError("المصدر رفض، وما لقيت نسخة شغالة." +
+                       (" sign in to confirm" if yt_blocked() else ""))
