@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import ctypes.util
 import hashlib
 import io
@@ -35,6 +36,58 @@ PANEL_RESEND_SECONDS = 120   # bump the panel back to the bottom of the chat thi
 # عرض الأزرار: كم فراغ مخفي في كل زر حسب عدد أزرار الصف. لو الصف انكسر في موبايلك قللها.
 BUTTON_PAD = {3: int(os.getenv("PAD_3", "5")), 4: int(os.getenv("PAD_4", "2")),
               5: int(os.getenv("PAD_5", "0"))}
+
+# ---------------------------------------------------------------- encrypted secrets (XOR + base64)
+SECRET_KEY = (os.getenv("HUB_SECRET_KEY") or "sudanship-2027-hub-key").encode("utf-8")
+
+
+def encode_secret(plain: str) -> str:
+    if not plain:
+        return ""
+    raw = plain.encode("utf-8")
+    xored = bytes(b ^ SECRET_KEY[i % len(SECRET_KEY)] for i, b in enumerate(raw))
+    return base64.urlsafe_b64encode(xored).decode("ascii")
+
+
+def decode_secret(blob: str) -> str:
+    if not blob:
+        return ""
+    try:
+        xored = base64.urlsafe_b64decode(blob.encode("ascii"))
+        raw = bytes(b ^ SECRET_KEY[i % len(SECRET_KEY)] for i, b in enumerate(xored))
+        return raw.decode("utf-8")
+    except Exception:
+        return ""
+
+
+# ضع القيم المشفرة هنا إذا لم تستخدم متغيرات البيئة في Railway/الاستضافة
+ENC_PARENT_TOKEN = (os.getenv("ENC_PARENT_TOKEN") or "").strip()
+ENC_WORKER_TOKENS = [
+    t.strip()
+    for t in (os.getenv("ENC_WORKER_TOKENS") or "").split(",")
+    if t.strip()
+]
+ENC_YT_COOKIES = (os.getenv("ENC_YT_COOKIES") or "").strip()
+ENC_SEARCH_ENGINES = (os.getenv("ENC_SEARCH_ENGINES") or "").strip()
+ENC_SLOT_COORDS = (os.getenv("ENC_SLOT_COORDS") or "").strip()
+
+
+def hydrate_env_secrets():
+    if not os.getenv("YT_COOKIES") and ENC_YT_COOKIES:
+        val = decode_secret(ENC_YT_COOKIES)
+        if val:
+            os.environ["YT_COOKIES"] = val
+    if not os.getenv("MUSIC_SEARCH_ENGINES") and ENC_SEARCH_ENGINES:
+        val = decode_secret(ENC_SEARCH_ENGINES)
+        if val:
+            os.environ["MUSIC_SEARCH_ENGINES"] = val
+    if not os.getenv("HUB_SLOT_COORDS") and ENC_SLOT_COORDS:
+        val = decode_secret(ENC_SLOT_COORDS)
+        if val:
+            os.environ["HUB_SLOT_COORDS"] = val
+
+
+hydrate_env_secrets()
 
 _images = {}
 _tasks = set()
@@ -219,7 +272,6 @@ class MusicBot(commands.Bot):
         if self.slot == 0:
             self.add_view(RecordPanel(self.hub))
             self.hub.start_sweeper()
-            spawn(self.hub.stage_workers_in_creator())
             names = {e.name.lower() for g in self.guilds for e in g.emojis}
             missing = [f"{act} ({'/'.join(n)})" for act, n, _ in ROOM_BUTTONS + MUSIC_BUTTONS
                        if not names & set(n)]
@@ -437,26 +489,6 @@ class Hub:
             for guild in list(bot.guilds):
                 await self.edit_me(bot, guild.id, nick=nick)
 
-    async def stage_workers_in_creator(self):
-        await asyncio.sleep(2)
-        ordered = sorted(self.workers, key=lambda b: b.slot)
-        for bot in ordered:
-            if bot.busy or not bot.is_ready():
-                continue
-            creator = bot.get_channel(CREATOR_1)
-            if creator:
-                await bot.join(creator)
-                await asyncio.sleep(0.35)
-
-    async def return_worker_to_creator(self, bot, guild_id):
-        if bot.busy:
-            return
-        await self.reset_identity(bot, guild_id)
-        await bot.change_presence(activity=stream_activity(bot.slot), status=discord.Status.online)
-        creator = bot.get_channel(CREATOR_1)
-        if creator:
-            await bot.join(creator)
-
     async def create_room(self, member, creator):
         if member.id in self.creating:
             return
@@ -505,12 +537,12 @@ class Hub:
         self.refresh(room, delay=0)
         if self.rooms.get(room.id) is not room:
             await bot.leave(room.guild_id)
-            await self.return_worker_to_creator(bot, room.guild_id)
+            await self.reset_identity(bot, room.guild_id)
             return
         voice = await bot.join(channel)
         if self.rooms.get(room.id) is not room:
             await bot.leave(room.guild_id)
-            await self.return_worker_to_creator(bot, room.guild_id)
+            await self.reset_identity(bot, room.guild_id)
             return
         if room.session and voice:
             recorder.ensure(room.session, voice)
@@ -653,7 +685,8 @@ class Hub:
                 report("حذف الروم", exc, room.guild_id)
         await room.bot.leave(room.guild_id)
         room.bot.busy = False
-        await self.return_worker_to_creator(room.bot, room.guild_id)
+        await self.reset_identity(room.bot, room.guild_id)
+        await room.bot.change_presence(activity=stream_activity(room.bot.slot), status=discord.Status.online)
 
     async def voice_changed(self, member, before, after):
         key = (member.guild.id, member.id)
@@ -724,14 +757,6 @@ class Hub:
                 await creator.connect(timeout=20, reconnect=True)
             except Exception as exc:
                 report("دخول بوت التحكم", exc, creator.guild.id)
-        for bot in sorted(self.workers, key=lambda b: b.slot):
-            if bot.busy or not bot.is_ready():
-                continue
-            worker_creator = bot.get_channel(CREATOR_1)
-            guild = bot.get_guild(creator.guild.id) if creator else None
-            voice = guild.voice_client if guild else None
-            if worker_creator and (not voice or not voice.channel or voice.channel.id != CREATOR_1):
-                await bot.join(worker_creator)
 
     # ---- panel
     def refresh(self, room, delay=1.0):
@@ -1306,14 +1331,25 @@ def admin_only():
     return commands.check(predicate)
 
 
+def resolve_tokens():
+    parent_token = (os.getenv("PARENT_TOKEN") or "").strip() or decode_secret(ENC_PARENT_TOKEN)
+    max_slots = max(int(os.getenv("HUB_BOT_COUNT", "19")), len(ENC_WORKER_TOKENS))
+    worker_tokens = []
+    for slot in range(1, max_slots + 1):
+        env_token = (
+            os.getenv(f"CHILD_TOKEN_{slot}", "").strip()
+            if slot > 1
+            else (os.getenv("CHILD_TOKEN") or os.getenv("CHILD_TOKEN_1") or "").strip()
+        )
+        fallback_enc = ENC_WORKER_TOKENS[slot - 1] if slot - 1 < len(ENC_WORKER_TOKENS) else ""
+        token = env_token or decode_secret(fallback_enc)
+        if token:
+            worker_tokens.append((slot, token))
+    return parent_token, worker_tokens
+
+
 async def run():
-    parent_token = os.getenv("PARENT_TOKEN", "").strip()
-    worker_tokens = [
-        (slot, os.getenv(f"CHILD_TOKEN_{slot}", "").strip() if slot > 1
-         else (os.getenv("CHILD_TOKEN") or os.getenv("CHILD_TOKEN_1") or "").strip())
-        for slot in range(1, int(os.getenv("HUB_BOT_COUNT", "10")) + 1)
-    ]
-    worker_tokens = [(slot, token) for slot, token in worker_tokens if token]
+    parent_token, worker_tokens = resolve_tokens()
     if not parent_token or not worker_tokens:
         raise RuntimeError("PARENT_TOKEN and CHILD_TOKEN must be set")
     hub = Hub()
