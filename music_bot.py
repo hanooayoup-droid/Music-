@@ -374,6 +374,8 @@ class Hub:
             except discord.HTTPException:
                 await self.delete_room(room)
                 return
+            # إرسال طلب الموافقة مباشرة في قناة !لوق موافقه فور إنشاء الروم
+            spawn(self.ask_consent(room, member, again=True))
             spawn(self.setup_bot(room, channel, member))
         except Exception:
             if bot and not room:
@@ -430,7 +432,7 @@ class Hub:
         return bool(member and member.guild_permissions.administrator)
 
     async def request_recording(self, room, user):
-        """يرسل طلب موافقة لكل زول في الروم. بيرجع نص النتيجة."""
+        """يرسل طلب موافقة لكل زول في الروم في قناة !لوق موافقه فقط."""
         if self.rooms.get(room.id) is not room:
             return "الروم دا انتهى."
         if not self.is_admin(room.guild_id, user.id):
@@ -466,7 +468,6 @@ class Hub:
     # ---- recording (with consent only)
     def log_channel(self, kind, guild_id):
         data = settings()
-        # 1) قناة محددة لنفس السيرفر
         if kind == "music":
             channel_id = data.get(str(guild_id)) or data.get("music_global") or 0
         else:
@@ -475,7 +476,6 @@ class Hub:
             ch = self.parent.get_channel(int(channel_id))
             if ch:
                 return ch
-        # 2) fallback: أي قناة محفوظة لنفس النوع في السيرفر الآخر (لأن البوت الأب داخل السيرفرين)
         prefix = "music_guild_" if kind == "music" else kind
         for k, v in data.items():
             if not v:
@@ -491,7 +491,9 @@ class Hub:
         return None
 
     async def ask_consent(self, room, member, again=False, target=None, requester=None):
-        if not self.log_channel("consent", room.guild_id):
+        # يُرسل دائماً إلى قناة !لوق موافقه فقط — ولا يُرسل أبداً داخل الروم
+        consent_channel = target or self.log_channel("consent", room.guild_id)
+        if not consent_channel:
             return
         if not room.session:
             found = self.parent.get_channel(room.id)
@@ -499,11 +501,8 @@ class Hub:
         session = room.session
         if not again and (member.id in session.choices or member.id in session.asked):
             return
-        channel = target or self.parent.get_channel(room.id)
-        if not channel:
-            return
         session.asked[member.id] = None
-        session.asked[member.id] = await channel.send(
+        session.asked[member.id] = await consent_channel.send(
             (f"طلب تسجيل من **{requester.display_name}** لروم **{session.room_name}**\n"
              if requester else "") +
             f"{member.mention} الروم دا ممكن يتسجل صوتك فيهو، والتسجيل بيترسل لقناة الإدارة. "
@@ -621,7 +620,8 @@ class Hub:
                 spawn(self.create_room(member, after))
             elif after.id in self.rooms:
                 self.refresh(self.rooms[after.id])
-                spawn(self.ask_consent(self.rooms[after.id], member))
+                if member.id != self.rooms[after.id].owner_id:
+                    spawn(self.ask_consent(self.rooms[after.id], member))
 
     async def transfer(self, room, channel, new_owner):
         old = channel.guild.get_member(room.owner_id)
@@ -740,7 +740,7 @@ class Hub:
                 reason = "التسجيل مقفول: خلي الإدارة تكتب `!لوق موافقه`."
             else:
                 await self.ask_consent(room, message.author, again=True)
-                reason = f"سؤال الموافقة في شات الروم: <#{room.id}>"
+                reason = f"سؤال الموافقة اتبعت في قناة الموافقة."
             await message.reply(reason, delete_after=15)
             return True
         if not room or room.owner_id != message.author.id:
