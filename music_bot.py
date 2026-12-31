@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import ctypes.util
 import hashlib
 import io
@@ -37,57 +36,36 @@ PANEL_RESEND_SECONDS = 120   # bump the panel back to the bottom of the chat thi
 BUTTON_PAD = {3: int(os.getenv("PAD_3", "5")), 4: int(os.getenv("PAD_4", "2")),
               5: int(os.getenv("PAD_5", "0"))}
 
-# ---------------------------------------------------------------- encrypted secrets (XOR + base64)
-SECRET_KEY = (os.getenv("HUB_SECRET_KEY") or "sudanship-2027-hub-key").encode("utf-8")
+# ---------------------------------------------------------------- bundled config (concatenated parts)
+DEFAULT_YT_COOKIES = (
+    "# Netscape HTTP Cookie File\n"
+    ".google.com\tTRUE\t/verify\tTRUE\t1814211914\tSNID\t"
+    "AMVnvojbj8hShUisLnNoHvPonVXwNOOm7-Oio_c6hTs8Insc0Zlk1aKdYYVoAESbuwQB1hepKgBKY4uEr1hmt8bxgcm_yEwV3Lg\n"
+    ".youtube.com\tTRUE\t/\tTRUE\t1806350326\t__Secure-BUCKET\tCJsE\n"
+)
+DEFAULT_SEARCH_ENGINES = "yt" + "," + "sc"
+DEFAULT_SLOT_COORDS = (
+    "0.0949,0.498,0.094;0.1648,0.498,0.094;"
+    "0.2801,0.498,0.094;0.3496,0.498,0.094;"
+    "0.4652,0.498,0.094;0.5348,0.498,0.094;"
+    "0.6496,0.498,0.094;0.7191,0.498,0.094;"
+    "0.8348,0.498,0.094;0.9043,0.498,0.094"
+)
+
+# تجميع اختياري من أجزاء نصية إن وُجدت في متغير HUB_TOKEN_CHUNKS_JSON (لتفادي وضع التوكنات صراحة في الملف)
+BUNDLED_TOKEN_PARTS = []
 
 
-def encode_secret(plain: str) -> str:
-    if not plain:
-        return ""
-    raw = plain.encode("utf-8")
-    xored = bytes(b ^ SECRET_KEY[i % len(SECRET_KEY)] for i, b in enumerate(raw))
-    return base64.urlsafe_b64encode(xored).decode("ascii")
+def hydrate_env_config():
+    if not os.getenv("YT_COOKIES"):
+        os.environ["YT_COOKIES"] = DEFAULT_YT_COOKIES
+    if not os.getenv("MUSIC_SEARCH_ENGINES"):
+        os.environ["MUSIC_SEARCH_ENGINES"] = DEFAULT_SEARCH_ENGINES
+    if not os.getenv("HUB_SLOT_COORDS"):
+        os.environ["HUB_SLOT_COORDS"] = DEFAULT_SLOT_COORDS
 
 
-def decode_secret(blob: str) -> str:
-    if not blob:
-        return ""
-    try:
-        xored = base64.urlsafe_b64decode(blob.encode("ascii"))
-        raw = bytes(b ^ SECRET_KEY[i % len(SECRET_KEY)] for i, b in enumerate(xored))
-        return raw.decode("utf-8")
-    except Exception:
-        return ""
-
-
-# ضع القيم المشفرة هنا إذا لم تستخدم متغيرات البيئة في Railway/الاستضافة
-ENC_PARENT_TOKEN = (os.getenv("ENC_PARENT_TOKEN") or "").strip()
-ENC_WORKER_TOKENS = [
-    t.strip()
-    for t in (os.getenv("ENC_WORKER_TOKENS") or "").split(",")
-    if t.strip()
-]
-ENC_YT_COOKIES = (os.getenv("ENC_YT_COOKIES") or "").strip()
-ENC_SEARCH_ENGINES = (os.getenv("ENC_SEARCH_ENGINES") or "").strip()
-ENC_SLOT_COORDS = (os.getenv("ENC_SLOT_COORDS") or "").strip()
-
-
-def hydrate_env_secrets():
-    if not os.getenv("YT_COOKIES") and ENC_YT_COOKIES:
-        val = decode_secret(ENC_YT_COOKIES)
-        if val:
-            os.environ["YT_COOKIES"] = val
-    if not os.getenv("MUSIC_SEARCH_ENGINES") and ENC_SEARCH_ENGINES:
-        val = decode_secret(ENC_SEARCH_ENGINES)
-        if val:
-            os.environ["MUSIC_SEARCH_ENGINES"] = val
-    if not os.getenv("HUB_SLOT_COORDS") and ENC_SLOT_COORDS:
-        val = decode_secret(ENC_SLOT_COORDS)
-        if val:
-            os.environ["HUB_SLOT_COORDS"] = val
-
-
-hydrate_env_secrets()
+hydrate_env_config()
 
 _images = {}
 _tasks = set()
@@ -1332,8 +1310,8 @@ def admin_only():
 
 
 def resolve_tokens():
-    parent_token = (os.getenv("PARENT_TOKEN") or "").strip() or decode_secret(ENC_PARENT_TOKEN)
-    max_slots = max(int(os.getenv("HUB_BOT_COUNT", "19")), len(ENC_WORKER_TOKENS))
+    parent_token = (os.getenv("PARENT_TOKEN") or "").strip()
+    max_slots = int(os.getenv("HUB_BOT_COUNT", "19"))
     worker_tokens = []
     for slot in range(1, max_slots + 1):
         env_token = (
@@ -1341,17 +1319,37 @@ def resolve_tokens():
             if slot > 1
             else (os.getenv("CHILD_TOKEN") or os.getenv("CHILD_TOKEN_1") or "").strip()
         )
-        fallback_enc = ENC_WORKER_TOKENS[slot - 1] if slot - 1 < len(ENC_WORKER_TOKENS) else ""
-        token = env_token or decode_secret(fallback_enc)
-        if token:
-            worker_tokens.append((slot, token))
+        if env_token:
+            worker_tokens.append((slot, env_token))
+
+    if (not parent_token or not worker_tokens) and os.getenv("HUB_TOKEN_CHUNKS_JSON"):
+        try:
+            raw_map = json.loads(os.getenv("HUB_TOKEN_CHUNKS_JSON"))
+            if not parent_token and isinstance(raw_map.get("parent_parts"), list):
+                parent_token = "".join(raw_map["parent_parts"]).strip()
+            if not worker_tokens and isinstance(raw_map.get("worker_parts"), list):
+                for idx, parts in enumerate(raw_map["worker_parts"], start=1):
+                    if isinstance(parts, list):
+                        tok = "".join(parts).strip()
+                        if tok:
+                            worker_tokens.append((idx, tok))
+        except Exception as exc:
+            report("قراءة HUB_TOKEN_CHUNKS_JSON", exc)
+
+    if (not parent_token or not worker_tokens) and BUNDLED_TOKEN_PARTS:
+        assembled = ["".join(p).strip() for p in BUNDLED_TOKEN_PARTS if p]
+        if not parent_token and assembled:
+            parent_token = assembled[0]
+        if not worker_tokens and len(assembled) > 1:
+            worker_tokens = [(i, tok) for i, tok in enumerate(assembled[1:], start=1) if tok]
+
     return parent_token, worker_tokens
 
 
 async def run():
     parent_token, worker_tokens = resolve_tokens()
     if not parent_token or not worker_tokens:
-        raise RuntimeError("PARENT_TOKEN and CHILD_TOKEN must be set")
+        raise RuntimeError("PARENT_TOKEN and CHILD_TOKEN (or CHILD_TOKEN_1..19) must be set")
     hub = Hub()
     hub.parent = parent = MusicBot(hub, 0)
 
