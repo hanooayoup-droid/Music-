@@ -1,5 +1,6 @@
 import asyncio
 import ctypes.util
+import hashlib
 import io
 import json
 import os
@@ -22,7 +23,8 @@ CATEGORY_1 = int(os.getenv("CATEGORY_ID_1", "0") or "0")
 CATEGORY_2 = int(os.getenv("CATEGORY_ID_2", "0") or "0")
 LADY_ROLE_NAMES = ("lady", "lady verified")
 STREAM_URL = os.getenv("BOT_STREAM_URL", "https://twitch.tv/sudanship").strip() or "https://twitch.tv/sudanship"
-BOT_AVATAR_FILE = (os.getenv("BOT_AVATAR_FILE") or "bot_avatar.png").strip()
+BOT_AVATAR_FILE = (os.getenv("BOT_AVATAR_FILE") or "assets/bot_avatar.png").strip()
+AVATAR_MIN_INTERVAL = float(os.getenv("AVATAR_MIN_INTERVAL", "90"))
 PREFIX = (os.getenv("HUB_PREFIX") or "!").strip() or "!"
 SETTINGS_FILE = os.getenv("MUSIC_LOG_FILE", "/tmp/sudanship_music_log.json").strip()
 NAME = "sudanship | Music"
@@ -73,7 +75,7 @@ def download(url):
 
 
 def load_bot_avatar_file():
-    candidates = [BOT_AVATAR_FILE, "bot_avatar.png", "assets/bot_avatar.png"]
+    candidates = [BOT_AVATAR_FILE, "assets/bot_avatar.png", "bot_avatar.png"]
     for path in candidates:
         if path and os.path.isfile(path):
             try:
@@ -84,6 +86,10 @@ def load_bot_avatar_file():
             except OSError as exc:
                 report("قراءة صورة البوت", exc)
     return None
+
+
+def bytes_hash(data):
+    return hashlib.sha1(data).hexdigest() if data else None
 
 
 def settings():
@@ -199,6 +205,8 @@ class MusicBot(commands.Bot):
         self.player = Player()
         self.busy = False
         self.base_avatar = None
+        self.last_avatar_hash = None
+        self.avatar_cooldown_until = 0.0
         self.voice_lock, self.identity_lock = asyncio.Lock(), asyncio.Lock()
 
     async def on_ready(self):
@@ -424,16 +432,10 @@ class Hub:
         preset = await thread(load_bot_avatar_file)
         if preset:
             bot.base_avatar = preset
-        elif bot.user and bot.base_avatar is None:
-            url = bot.user.display_avatar.with_format("png").with_size(256).url
-            bot.base_avatar = await thread(download, url)
         nick = worker_nick(bot.slot)
         async with bot.identity_lock:
             for guild in list(bot.guilds):
-                values = {"nick": nick}
-                if bot.base_avatar:
-                    values["avatar"] = bot.base_avatar
-                await self.edit_me(bot, guild.id, **values)
+                await self.edit_me(bot, guild.id, nick=nick)
 
     async def stage_workers_in_creator(self):
         await asyncio.sleep(2)
@@ -499,22 +501,19 @@ class Hub:
 
     async def setup_bot(self, room, channel, member):
         bot = room.bot
-        identity = spawn(self.set_identity(room, member))
+        await self.set_identity(room, member)
         self.refresh(room, delay=0)
-        await asyncio.wait({identity}, timeout=3)
         if self.rooms.get(room.id) is not room:
+            await bot.leave(room.guild_id)
+            await self.return_worker_to_creator(bot, room.guild_id)
             return
         voice = await bot.join(channel)
         if self.rooms.get(room.id) is not room:
             await bot.leave(room.guild_id)
-            spawn(self.return_worker_to_creator(bot, room.guild_id))
+            await self.return_worker_to_creator(bot, room.guild_id)
             return
         if room.session and voice:
             recorder.ensure(room.session, voice)
-        if not identity.done():
-            await identity
-            if self.rooms.get(room.id) is room:
-                await bot.rejoin(channel)
 
     async def set_identity(self, room, member):
         bot = room.bot
@@ -525,33 +524,52 @@ class Hub:
             if self.rooms.get(room.id) is not room:
                 return
             if bot.base_avatar is None:
-                preset = await thread(load_bot_avatar_file)
-                if preset:
-                    bot.base_avatar = preset
-                elif bot.user:
-                    bot.base_avatar = await thread(
-                        download, bot.user.display_avatar.with_format("png").with_size(256).url)
+                bot.base_avatar = await thread(load_bot_avatar_file)
             await self.edit_me(bot, room.guild_id, nick=owner_name)
             if data:
-                await self.edit_me(bot, room.guild_id, avatar=data)
+                await self.edit_me(bot, room.guild_id, avatar=data, force_avatar=False)
 
-    async def edit_me(self, bot, guild_id, **values):
+    async def edit_me(self, bot, guild_id, avatar=None, force_avatar=False, **values):
         guild = bot.get_guild(guild_id)
-        if guild and guild.me:
-            try:
-                await asyncio.wait_for(guild.me.edit(**values), 8)
-            except Exception as exc:
-                report("تغيير اسم/صورة البوت", exc, guild_id)
+        if not (guild and guild.me):
+            return
+        payload = dict(values)
+        now = time.monotonic()
+        if avatar is not None:
+            digest = bytes_hash(avatar)
+            same_avatar = digest == bot.last_avatar_hash
+            cooling_down = now < bot.avatar_cooldown_until
+            if not same_avatar and (force_avatar or not cooling_down):
+                payload["avatar"] = avatar
+        if not payload:
+            return
+        try:
+            await asyncio.wait_for(guild.me.edit(**payload), 8)
+            if "avatar" in payload:
+                bot.last_avatar_hash = bytes_hash(payload["avatar"])
+                bot.avatar_cooldown_until = now + AVATAR_MIN_INTERVAL
+        except discord.HTTPException as exc:
+            if exc.code == 50035 and "avatar" in payload:
+                bot.avatar_cooldown_until = now + max(AVATAR_MIN_INTERVAL, 300.0)
+                payload.pop("avatar", None)
+                if payload:
+                    try:
+                        await asyncio.wait_for(guild.me.edit(**payload), 8)
+                    except Exception as inner_exc:
+                        report("تغيير اسم البوت", inner_exc, guild_id)
+                return
+            report("تغيير اسم/صورة البوت", exc, guild_id)
+        except Exception as exc:
+            report("تغيير اسم/صورة البوت", exc, guild_id)
 
     async def reset_identity(self, bot, guild_id):
         async with bot.identity_lock:
             if not bot.busy:
                 if bot.base_avatar is None:
                     bot.base_avatar = await thread(load_bot_avatar_file)
-                values = {"nick": worker_nick(bot.slot)}
-                if bot.base_avatar:
-                    values["avatar"] = bot.base_avatar
-                await self.edit_me(bot, guild_id, **values)
+                await self.edit_me(
+                    bot, guild_id, avatar=bot.base_avatar, force_avatar=False,
+                    nick=worker_nick(bot.slot))
 
     def is_admin(self, guild_id, user_id):
         guild = self.parent.get_guild(guild_id)
@@ -635,7 +653,7 @@ class Hub:
                 report("حذف الروم", exc, room.guild_id)
         await room.bot.leave(room.guild_id)
         room.bot.busy = False
-        spawn(self.return_worker_to_creator(room.bot, room.guild_id))
+        await self.return_worker_to_creator(room.bot, room.guild_id)
 
     async def voice_changed(self, member, before, after):
         key = (member.guild.id, member.id)
@@ -653,7 +671,6 @@ class Hub:
                 if member.id == room.owner_id:
                     spawn(self.transfer(room, before, people[0]))
                 self.refresh(room)
-                spawn(self.bounce_bot_on_member_leave(room, before))
         if after:
             if after.id in (CREATOR_1, CREATOR_2):
                 spawn(self.create_room(member, after))
@@ -661,16 +678,6 @@ class Hub:
                 active_room = self.rooms[after.id]
                 self.activate_recording(active_room, member)
                 self.refresh(active_room)
-
-    async def bounce_bot_on_member_leave(self, room, channel):
-        bot = room.bot
-        creator = bot.get_channel(CREATOR_1)
-        if not creator:
-            return
-        await bot.join(creator)
-        await asyncio.sleep(1.5)
-        if self.rooms.get(room.id) is room and humans(self.parent.get_channel(room.id) or channel):
-            await bot.join(bot.get_channel(room.id))
 
     async def transfer(self, room, channel, new_owner):
         old = channel.guild.get_member(room.owner_id)
