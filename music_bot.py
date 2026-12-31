@@ -36,14 +36,14 @@ PANEL_RESEND_SECONDS = 120   # bump the panel back to the bottom of the chat thi
 BUTTON_PAD = {3: int(os.getenv("PAD_3", "5")), 4: int(os.getenv("PAD_4", "2")),
               5: int(os.getenv("PAD_5", "0"))}
 
-# ---------------------------------------------------------------- bundled config (concatenated parts)
+# ---------------------------------------------------------------- bundled config
 DEFAULT_YT_COOKIES = (
     "# Netscape HTTP Cookie File\n"
     ".google.com\tTRUE\t/verify\tTRUE\t1814211914\tSNID\t"
     "AMVnvojbj8hShUisLnNoHvPonVXwNOOm7-Oio_c6hTs8Insc0Zlk1aKdYYVoAESbuwQB1hepKgBKY4uEr1hmt8bxgcm_yEwV3Lg\n"
     ".youtube.com\tTRUE\t/\tTRUE\t1806350326\t__Secure-BUCKET\tCJsE\n"
 )
-DEFAULT_SEARCH_ENGINES = "yt" + "," + "sc"
+DEFAULT_SEARCH_ENGINES = "yt,sc"
 DEFAULT_SLOT_COORDS = (
     "0.0949,0.498,0.094;0.1648,0.498,0.094;"
     "0.2801,0.498,0.094;0.3496,0.498,0.094;"
@@ -52,48 +52,7 @@ DEFAULT_SLOT_COORDS = (
     "0.8348,0.498,0.094;0.9043,0.498,0.094"
 )
 
-BUNDLED_TOKEN_PARTS = [
-    # 0: الأب (Control)
-    ["MTU4Njg5OTY2MzYzMjU5NzAxNA", ".G8Gr7w.", "F8JwyTpWEfcI3lcoEmCwGWim7cnswFHP3FYcEc"],
-    # 1: عامل #1
-    ["MTU4NzM1NjkzMjc2MTQ1MjYyNw", ".Gq58z9.", "dpN6TnoPWkZUohB8KL3eF16z4HbaTcxddAERoM"],
-    # 2: عامل #2
-    ["MTU4NzM1ODIwNTg1MDQyMzQzMA", ".GBdoMW.", "es3d00V0WSBuLlgX-smCKxZw1wtiAUqtfVDFd0"],
-    # 3: عامل #3
-    ["MTU4NzM1OTMwODgwMTM3NjI4MA", ".GyV7vO.", "mYf5uA28EHDSjwqqzuUcnhmkib44yycCA-utjc"],
-    # 4: عامل #4
-    ["MTU4NzM2MDU0Mzc2MzYwMzUyOQ", ".GanrU2.", "FZYiqShKc8Lnz7QWgrRs4f8yVOZJO0QuZ31Boc"],
-    # 5: عامل #5
-    ["MTU4NzM2MTMwNTM3Mzk3MDU1Ng", ".GDCG2P.", "DrVjPt_SO9L52jsGTYduWBUzW4LEPIIJt0OFVw"],
-    # 6: عامل #6
-    ["MTU4NzM2MjQyMjM0NjIyNzgxNw", ".GryGMP.", "Jz7wwymkKq9fVoAmdFb86OSL_LXcsqy886Rl_c"],
-    # 7: عامل #7
-    ["MTU4NzM2MzUxMTkyMTgwMzQ0OA", ".GzPc3V.", "_6wXGpWMZVDm2A_LKmrbSfekkwues5ou1Qzfbo"],
-    # 8: عامل #8
-    ["MTU4NzM2NDY0MTkwODk4NTg1OA", ".G5CkZe.", "61vZy3L2vNEIzmkrorc672Pj57wHOtBFusSdns"],
-    # 9: عامل #9
-    ["MTU4NzM2NTU4MTYyNjI4MjAxNg", ".Gc474V.", "5aTMpbxmyLwVKKZ9A32ROdSWAHxrryVqm_zo1s"],
-    # 10: عامل #10
-    ["MTU4ODMwMTI4MjYyNjUxMTAwMQ", ".GRtG70.", "_qhPOxoEB_aaRJFPqy47K38jGvjL69J9sshoIY"],
-    # 11: عامل #11
-    ["MTU4ODMwMTg5OTYyNTUyOTUyNw", ".GGbLdA.", "hfxVNwnbVEtomnyd8N6Fe7L3r6WMYssGnAI2E0"],
-    # 12: عامل #12
-    ["MTU4ODMwMjUyNjMyMTUyNDg2MA", ".Godq8e.", "xcN0PrPLmTyhfnXkGC-eWGhIjcacfnqW1lmZ0I"],
-    # 13: عامل #13
-    ["MTU4ODMwMzgwNzMxNjc1ODU5MA", ".GDfY8p.", "KmzsrHKmYaUJV5VMep70jP4ImWMSI0SJLIx9xU"],
-    # 14: عامل #14
-    ["MTU4ODMwMzE0NjU3OTQwMjg1NQ", ".GFxHzd.", "pDfHxainBl0A_SNRw_mIiaxSB8rlQuNt-BYeFw"],
-    # 15: عامل #15
-    ["MTU4ODMwNDQ4NTQ4NTI1Njc3Nw", ".GJEF2G.", "OtBXN3B3-trOWfS55_dNZ_NN5C5iPC3wRL4JAs"],
-    # 16: عامل #16
-    ["MTU4ODMwNTI5MjM0Nzg0MjcxMg", ".GZW3Yo.", "tL4qkRqe1H4NdvSsMn39rJoHCRhuoBQyNTjJyw"],
-    # 17: عامل #17
-    ["MTU4ODMwNTk0MjY4Njk5ODY4OA", ".Gu4oFe.", "T1JBqFyDKtyNbjj_mGc-eG3ldarAFcPmVK-e5g"],
-    # 18: عامل #18
-    ["MTU4ODMwNjY3MDQ5NTIwMzQwMA", ".Gc6JkH.", "SVQphOHDRyT02eZUk7n8FjzzGG8w-WYAYHpbY0"],
-    # 19: عامل #19
-    ["MTU4ODMwNzg1MzIxMzQ0MjEzMA", ".GhRAjs.", "I9qyR3FKPGWSG_6tU2Wq7TALzIIuxET14LtZVg"],
-]
+BUNDLED_TOKEN_PARTS = []
 
 
 def hydrate_env_config():
@@ -1336,11 +1295,13 @@ class RoomPicker(discord.ui.View):
 
 # ---------------------------------------------------------------- start
 async def keep_running(bot, token, delay):
-    await asyncio.sleep(delay)
+    if delay > 0:
+        await asyncio.sleep(delay)
     try:
         await bot.start(token)
     except discord.LoginFailure as exc:
         report(f"تسجيل دخول البوت #{bot.slot}", exc)
+        print(f"[LOGIN FAILED] slot={bot.slot}: {exc}", flush=True)
 
 
 def admin_only():
@@ -1387,6 +1348,7 @@ def resolve_tokens():
 
 
 async def run():
+    print(f"[START] {NAME}", flush=True)
     parent_token, worker_tokens = resolve_tokens()
     if not parent_token or not worker_tokens:
         raise RuntimeError("PARENT_TOKEN and CHILD_TOKEN (or CHILD_TOKEN_1..19) must be set")
@@ -1443,7 +1405,11 @@ async def run():
     debuglog.setup(asyncio.get_running_loop(), send_debug)
 
     hub.workers = [MusicBot(hub, slot) for slot, _ in worker_tokens]
-    bots = [(parent, parent_token)] + [
-        (bot, token) for bot, (_, token) in zip(hub.workers, worker_tokens)
-    ]
-    await asyncio.gather(*[keep_running(bot, token, i * 1.2) for i, (bot, token) in enumerate(bots)])
+    tasks = [keep_running(parent, parent_token, 0.0)]
+    for i, (bot, token) in enumerate(zip(hub.workers, [t for _, t in worker_tokens]), start=1):
+        tasks.append(keep_running(bot, token, i * 2.0))
+    await asyncio.gather(*tasks)
+
+
+if __name__ == "__main__":
+    asyncio.run(run())
