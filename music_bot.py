@@ -16,8 +16,9 @@ import recorder
 import search
 from debuglog import report
 
-CREATOR_1 = int(os.getenv("CREATOR_CHANNEL_ID_1", "1587769240159785041"))
-CREATOR_2 = int(os.getenv("CREATOR_CHANNEL_ID_2", "1587769490379251722"))
+CREATOR_1 = int(os.getenv("CREATOR_CHANNEL_ID_1", "1588110744342241390"))
+CREATOR_2 = int(os.getenv("CREATOR_CHANNEL_ID_2", "1588109783070679250"))
+LADY_ROLE_NAMES = ("lady", "lady verified")
 PREFIX = (os.getenv("HUB_PREFIX") or "!").strip() or "!"
 SETTINGS_FILE = os.getenv("MUSIC_LOG_FILE", "/tmp/sudanship_music_log.json").strip()
 NAME = "sudanship | Music"
@@ -295,9 +296,10 @@ class MusicBot(commands.Bot):
 
 # ---------------------------------------------------------------- rooms
 class Room:
-    def __init__(self, channel, owner_id, bot):
+    def __init__(self, channel, owner_id, bot, ladies_only=False):
         self.id, self.guild_id = channel.id, channel.guild.id
         self.owner_id, self.bot = owner_id, bot
+        self.ladies_only = ladies_only
         self.locked = self.hidden = self.chat_locked = False
         self.trusted = set()
         self.control = self.music = None
@@ -314,6 +316,30 @@ def overwrite_for_owner():
         view_channel=True, connect=True, speak=True, stream=True, mute_members=True,
         deafen_members=True, move_members=True, manage_channels=True, manage_messages=True,
         send_messages=True, embed_links=True, attach_files=True)
+
+
+def overwrite_for_lady():
+    return discord.PermissionOverwrite(
+        view_channel=True, connect=True, speak=True, stream=True,
+        use_voice_activation=True, send_messages=True, embed_links=True,
+        attach_files=True, read_message_history=True)
+
+
+def overwrite_for_everyone(ladies_only=False):
+    if ladies_only:
+        return discord.PermissionOverwrite(
+            view_channel=False, connect=False, speak=False, stream=False,
+            use_voice_activation=False, send_messages=False, embed_links=False,
+            attach_files=False, read_message_history=False)
+    return discord.PermissionOverwrite(
+        view_channel=True, connect=True, speak=True, stream=True,
+        use_voice_activation=True, send_messages=True, embed_links=True,
+        attach_files=True, read_message_history=True)
+
+
+def lady_roles(guild):
+    wanted = set(LADY_ROLE_NAMES)
+    return [r for r in guild.roles if r.name.strip().lower() in wanted]
 
 
 async def change_permissions(channel, target, **values):
@@ -352,13 +378,14 @@ class Hub:
                 await creator.send(f"{member.mention} كل البوتات مشغولة، جرب بعد شوية.", delete_after=8)
                 return
             bot.busy = True
+            ladies_only = creator.id == CREATOR_2
             overwrites = {
-                guild.default_role: discord.PermissionOverwrite(
-                    view_channel=True, connect=True, speak=True, stream=True,
-                    use_voice_activation=True, send_messages=True, embed_links=True,
-                    attach_files=True, read_message_history=True),
+                guild.default_role: overwrite_for_everyone(ladies_only=ladies_only),
                 member: overwrite_for_owner(),
             }
+            if ladies_only:
+                for role in lady_roles(guild):
+                    overwrites[role] = overwrite_for_lady()
             bot_member = guild.get_member(bot.user.id)
             if bot_member:
                 overwrites[bot_member] = overwrite_for_owner()
@@ -368,13 +395,12 @@ class Hub:
             channel = await guild.create_voice_channel(
                 name=member.display_name[:100], category=category, overwrites=overwrites,
                 bitrate=int(guild.bitrate_limit), reason=f"room for {member}")
-            room = self.rooms[channel.id] = Room(channel, member.id, bot)
+            room = self.rooms[channel.id] = Room(channel, member.id, bot, ladies_only=ladies_only)
             try:
                 await member.move_to(channel)
             except discord.HTTPException:
                 await self.delete_room(room)
                 return
-            # بدء التسجيل التلقائي فوراً بدون أي رسالة أو موافقة
             self.activate_recording(room, member)
             spawn(self.setup_bot(room, channel, member))
         except Exception:
