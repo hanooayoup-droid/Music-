@@ -22,6 +22,7 @@ CATEGORY_1 = int(os.getenv("CATEGORY_ID_1", "0") or "0")
 CATEGORY_2 = int(os.getenv("CATEGORY_ID_2", "0") or "0")
 LADY_ROLE_NAMES = ("lady", "lady verified")
 STREAM_URL = os.getenv("BOT_STREAM_URL", "https://twitch.tv/sudanship").strip() or "https://twitch.tv/sudanship"
+BOT_AVATAR_FILE = (os.getenv("BOT_AVATAR_FILE") or "bot_avatar.png").strip()
 PREFIX = (os.getenv("HUB_PREFIX") or "!").strip() or "!"
 SETTINGS_FILE = os.getenv("MUSIC_LOG_FILE", "/tmp/sudanship_music_log.json").strip()
 NAME = "sudanship | Music"
@@ -71,6 +72,20 @@ def download(url):
     return _images[url]
 
 
+def load_bot_avatar_file():
+    candidates = [BOT_AVATAR_FILE, "bot_avatar.png", "assets/bot_avatar.png"]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            try:
+                with open(path, "rb") as handle:
+                    data = handle.read()
+                if data:
+                    return data
+            except OSError as exc:
+                report("قراءة صورة البوت", exc)
+    return None
+
+
 def settings():
     try:
         with open(SETTINGS_FILE, encoding="utf-8") as handle:
@@ -98,12 +113,12 @@ def clock(seconds):
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
-def worker_nick(slot):
-    return f"Bot {slot}"[:32]
+def worker_nick(_slot=None):
+    return "BOT"
 
 
 def stream_activity(slot):
-    label = "Control" if slot == 0 else f"Bot {slot}"
+    label = "Control" if slot == 0 else "BOT"
     return discord.Streaming(name=label, url=STREAM_URL)
 
 
@@ -406,13 +421,19 @@ class Hub:
         return random.choice(available) if available else None
 
     async def initialize_worker_identity(self, bot):
-        if bot.user and bot.base_avatar is None:
+        preset = await thread(load_bot_avatar_file)
+        if preset:
+            bot.base_avatar = preset
+        elif bot.user and bot.base_avatar is None:
             url = bot.user.display_avatar.with_format("png").with_size(256).url
             bot.base_avatar = await thread(download, url)
         nick = worker_nick(bot.slot)
         async with bot.identity_lock:
             for guild in list(bot.guilds):
-                await self.edit_me(bot, guild.id, nick=nick)
+                values = {"nick": nick}
+                if bot.base_avatar:
+                    values["avatar"] = bot.base_avatar
+                await self.edit_me(bot, guild.id, **values)
 
     async def stage_workers_in_creator(self):
         await asyncio.sleep(2)
@@ -503,8 +524,13 @@ class Hub:
         async with bot.identity_lock:
             if self.rooms.get(room.id) is not room:
                 return
-            if bot.user and bot.base_avatar is None:
-                bot.base_avatar = await thread(download, bot.user.display_avatar.with_format("png").with_size(256).url)
+            if bot.base_avatar is None:
+                preset = await thread(load_bot_avatar_file)
+                if preset:
+                    bot.base_avatar = preset
+                elif bot.user:
+                    bot.base_avatar = await thread(
+                        download, bot.user.display_avatar.with_format("png").with_size(256).url)
             await self.edit_me(bot, room.guild_id, nick=owner_name)
             if data:
                 await self.edit_me(bot, room.guild_id, avatar=data)
@@ -520,9 +546,12 @@ class Hub:
     async def reset_identity(self, bot, guild_id):
         async with bot.identity_lock:
             if not bot.busy:
-                await self.edit_me(bot, guild_id, nick=worker_nick(bot.slot))
+                if bot.base_avatar is None:
+                    bot.base_avatar = await thread(load_bot_avatar_file)
+                values = {"nick": worker_nick(bot.slot)}
                 if bot.base_avatar:
-                    await self.edit_me(bot, guild_id, avatar=bot.base_avatar)
+                    values["avatar"] = bot.base_avatar
+                await self.edit_me(bot, guild_id, **values)
 
     def is_admin(self, guild_id, user_id):
         guild = self.parent.get_guild(guild_id)
