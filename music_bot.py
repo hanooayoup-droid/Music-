@@ -97,6 +97,10 @@ def clock(seconds):
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
+def worker_nick(slot):
+    return f"music {slot}"[:32]
+
+
 # ---------------------------------------------------------------- private replies
 async def say(interaction, text=None, seconds=1, embed=None):
     """Only the member sees it, and it deletes itself almost right away."""
@@ -166,9 +170,12 @@ class MusicBot(commands.Bot):
         if not discord.opus.is_loaded():
             discord.opus.load_opus(ctypes.util.find_library("opus") or "libopus.so.0")
         print(f"[READY] {self.user} | slot={self.slot}", flush=True)
+        if self.slot > 0:
+            spawn(self.hub.apply_worker_nicks(self))
         if self.slot == 0:
             self.add_view(RecordPanel(self.hub))
             self.hub.start_sweeper()
+            spawn(self.hub.stage_workers_in_creator())
             names = {e.name.lower() for g in self.guilds for e in g.emojis}
             missing = [f"{act} ({'/'.join(n)})" for act, n, _ in ROOM_BUTTONS + MUSIC_BUTTONS
                        if not names & set(n)]
@@ -371,11 +378,28 @@ class Hub:
 
     # ---- create / delete
     def free_worker(self, guild):
-        for bot in self.workers:
-            mine = bot.get_guild(guild.id)
-            if not bot.busy and bot.is_ready() and mine:
-                return bot
-        return None
+        available = [
+            bot for bot in self.workers
+            if not bot.busy and bot.is_ready() and bot.get_guild(guild.id)
+        ]
+        return random.choice(available) if available else None
+
+    async def apply_worker_nicks(self, bot):
+        nick = worker_nick(bot.slot)
+        async with bot.identity_lock:
+            for guild in list(bot.guilds):
+                await self.edit_me(bot, guild.id, nick=nick)
+
+    async def stage_workers_in_creator(self):
+        await asyncio.sleep(2)
+        ordered = sorted(self.workers, key=lambda b: b.slot)[:10]
+        for bot in ordered:
+            if bot.busy or not bot.is_ready():
+                continue
+            creator = bot.get_channel(CREATOR_1)
+            if creator:
+                await bot.join(creator)
+                await asyncio.sleep(0.4)
 
     async def create_room(self, member, creator):
         if member.id in self.creating:
@@ -444,7 +468,7 @@ class Hub:
         async with bot.identity_lock:
             if self.rooms.get(room.id) is not room:
                 return
-            await self.edit_me(bot, room.guild_id, nick=member.display_name[:32])
+            await self.edit_me(bot, room.guild_id, nick=worker_nick(bot.slot))
             if data:
                 await self.edit_me(bot, room.guild_id, avatar=data)
 
@@ -459,7 +483,7 @@ class Hub:
     async def reset_identity(self, bot, guild_id):
         async with bot.identity_lock:
             if not bot.busy:
-                await self.edit_me(bot, guild_id, nick=None)
+                await self.edit_me(bot, guild_id, nick=worker_nick(bot.slot))
                 await self.edit_me(bot, guild_id, avatar=None)
 
     def is_admin(self, guild_id, user_id):
@@ -668,29 +692,10 @@ class Hub:
 
     async def text_command(self, message):
         content = message.content.strip()
-        parts = content.split()
-        if len(parts) == 2 and parts[0] == "-تسجيل":
-            code = parts[1].strip("<#>")
-            room = self.rooms.get(int(code)) if code.isdecimal() else None
-            if room:
-                self.activate_recording(room, message.author)
-                text = f"التسجيل شغال تلقائياً في الروم <#{room.id}> بدون موافقة."
-            else:
-                text = "ما لقيت روم شغال بالكود دا."
-            await message.reply(text, delete_after=15)
-            return True
-        if content not in ("-تشغيل", "-ايقاف", "-تسجيل"):
+        if content not in ("-تشغيل", "-ايقاف"):
             return False
         voice = message.author.voice
         room = self.rooms.get(voice.channel.id) if voice and voice.channel else None
-        if content == "-تسجيل":
-            if not room:
-                reason = "ادخل روم اتعمل من كريت روم."
-            else:
-                self.activate_recording(room, message.author)
-                reason = f"التسجيل شغال تلقائياً في الروم <#{room.id}> بدون موافقة."
-            await message.reply(reason, delete_after=15)
-            return True
         if not room or room.owner_id != message.author.id:
             return True
         room.panel_on = content == "-تشغيل"
@@ -884,7 +889,7 @@ async def room_action(hub, room, action, interaction):
     elif action == "reset_avatar":
         bot = room.bot
         async with bot.identity_lock:
-            await hub.edit_me(bot, room.guild_id, nick=None)
+            await hub.edit_me(bot, room.guild_id, nick=worker_nick(bot.slot))
             await hub.edit_me(bot, room.guild_id, avatar=None)
         await bot.rejoin(bot.get_channel(room.id))
         text = "رجع شكل البوت الأصلي."
@@ -1154,11 +1159,10 @@ class RecordPanel(discord.ui.View):
 
     async def show(self, interaction):
         hub = self.hub
-        rooms = [
-            r for r in hub.rooms.values()
-            if hub.is_admin(r.guild_id, interaction.user.id)
-            or (interaction.guild and interaction.user.guild_permissions.administrator)
-        ][:25]
+        if not (interaction.guild and interaction.user.guild_permissions.administrator):
+            await say(interaction, "للأدمن فقط.", seconds=6)
+            return
+        rooms = [r for r in hub.rooms.values() if hub.is_admin(r.guild_id, interaction.user.id)][:25]
         if not rooms:
             await say(interaction, "ما في روم شغال عندك صلاحية عليه (للأدمن بس).", seconds=6)
             return
@@ -1204,6 +1208,12 @@ async def keep_running(bot, token, delay):
         report(f"تسجيل دخول البوت #{bot.slot}", exc)
 
 
+def admin_only():
+    async def predicate(ctx):
+        return bool(ctx.guild and ctx.author.guild_permissions.administrator)
+    return commands.check(predicate)
+
+
 async def run():
     parent_token = os.getenv("PARENT_TOKEN", "").strip()
     tokens = [(os.getenv("CHILD_TOKEN") or os.getenv("CHILD_TOKEN_1") or "").strip()]
@@ -1215,7 +1225,7 @@ async def run():
     hub.parent = parent = MusicBot(hub, 0)
 
     @parent.command(name="بانل")
-    @commands.has_permissions(administrator=True)
+    @admin_only()
     async def show_status(ctx):
         busy = sum(bot.busy for bot in hub.workers)
         await ctx.send(embed=discord.Embed(
@@ -1225,14 +1235,14 @@ async def run():
                          f"• الرومات النشطة: **{len(hub.rooms)}**")))
 
     @parent.command(name="لوحه", aliases=["لوحة"])
-    @commands.has_permissions(administrator=True)
+    @admin_only()
     async def record_panel(ctx, kind: str = ""):
-        if kind == "تسجيل":
+        if kind in ("تسجيل", "***"):
             await ctx.send("**لوحة التسجيل**\nالتسجيل شغال تلقائياً عند دخول الروم بدون موافقة.",
                            view=RecordPanel(hub))
 
     @parent.command(name="لوق")
-    @commands.has_permissions(administrator=True)
+    @admin_only()
     async def set_log(ctx, kind: str = ""):
         gid = ctx.guild.id
         consent, debug = f"consent{gid}", f"debug{gid}"
@@ -1241,6 +1251,7 @@ async def run():
             "ادارة": (f"admin{gid}", "admin_global"),
             "موافقه": (consent, "consent_global"),
             "موافقة": (consent, "consent_global"),
+            "***": (f"record{gid}", "record_global"),
             "تسجيل": (f"record{gid}", "record_global"),
             "ديبل": (debug, "debug_global"),
             "ديبلوق": (debug, "debug_global"),
