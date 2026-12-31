@@ -20,7 +20,8 @@ SETTINGS_FILE = os.getenv("MUSIC_LOG_FILE", "/tmp/sudanship_music_log.json").str
 NAME = "sudanship | Music"
 COLOR = 0x5C3A28
 # Opus kbps ceiling; the real value is also capped by the voice channel bitrate
-MAX_KBPS = int(os.getenv("AUDIO_KBPS", "384"))
+MAX_KBPS = int(os.getenv("AUDIO_KBPS", "510"))
+PANEL_RESEND_SECONDS = 120   # bump the panel back to the bottom of the chat this often
 
 _images = {}
 _tasks = set()
@@ -88,13 +89,15 @@ def clock(seconds):
 
 
 # ---------------------------------------------------------------- private replies
-async def say(interaction, text, seconds=5):
-    """Only the member sees it, and it deletes itself."""
+async def say(interaction, text=None, seconds=1, embed=None):
+    """Only the member sees it, and it deletes itself almost right away."""
     try:
         if interaction.response.is_done():
-            await interaction.followup.send(text, ephemeral=True, delete_after=seconds, wait=True)
+            await interaction.followup.send(text, embed=embed, ephemeral=True,
+                                            delete_after=seconds, wait=True)
         else:
-            await interaction.response.send_message(text, ephemeral=True, delete_after=seconds)
+            await interaction.response.send_message(text, embed=embed, ephemeral=True,
+                                                     delete_after=seconds)
     except discord.HTTPException as exc:
         print("[REPLY FAILED]", exc, flush=True)
 
@@ -109,14 +112,17 @@ class Source(discord.PCMVolumeTransformer):
     def __init__(self, stream, agent, position, volume):
         before = ("-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 "
                   "-reconnect_delay_max 5 -multiple_requests 1 -rw_timeout 15000000 "
-                  "-probesize 64k -analyzeduration 0 -thread_queue_size 4096")
+                  "-probesize 1M -analyzeduration 2000000 -thread_queue_size 4096")
         if agent:
             before += f' -user_agent "{agent}"'
         if position:
             before += f" -ss {position:.0f}"
+        # aresample=async smooths out the small timing drift that causes clicks/crackle
+        # on a live stream; -ar/-ac keep every track on the same format discord expects.
         super().__init__(discord.FFmpegPCMAudio(
             stream, before_options=before,
-            options="-vn -loglevel error -ar 48000 -ac 2"), volume=volume)
+            options='-vn -loglevel error -ar 48000 -ac 2 -af "aresample=async=1:first_pts=0"'
+            ), volume=volume)
         self.offset, self.frames = position, 0
 
     def read(self):
@@ -239,9 +245,12 @@ class MusicBot(commands.Bot):
 
         def after(error):
             if error:
-                print("[AUDIO ERROR]", error, flush=True)
+                print("[AUDIO ERROR]", repr(error), flush=True)
             if generation == player.generation and player is self.player:
-                asyncio.run_coroutine_threadsafe(self.finished(room, generation), self.loop)
+                try:
+                    asyncio.run_coroutine_threadsafe(self.finished(room, generation), self.loop)
+                except Exception as exc:   # loop closed, bot restarting, etc.
+                    print("[AFTER CALLBACK FAILED]", repr(exc), flush=True)
 
         kbps = max(64, min(MAX_KBPS, (channel.bitrate or 96000) // 1000))
         voice.play(Source(stream, agent, 0, player.volume), after=after, bitrate=kbps,
@@ -301,9 +310,10 @@ class Room:
         self.trusted = set()
         self.control = self.music = None      # the two panel messages
         self.panel_on = True
-        self.born = time.monotonic()
+        self.born = self.last_full = time.monotonic()
         self.render_lock = asyncio.Lock()
-        self.pending = self.sleeper = None
+        self.pending = None
+        self.sleep_name = None     # set while the owner's "sleep" lock is on
 
 
 def overwrite_for_owner():
@@ -425,8 +435,6 @@ class Hub:
     async def delete_room(self, room):
         if self.rooms.pop(room.id, None) is None:
             return
-        if room.sleeper and room.sleeper is not asyncio.current_task():
-            room.sleeper.cancel()
         channel = self.parent.get_channel(room.id)
         if channel:                               # the channel goes first: fast
             try:
@@ -485,6 +493,9 @@ class Hub:
             channel = self.parent.get_channel(room.id)
             if not channel or (time.monotonic() - room.born > 10 and not humans(channel)):
                 await self.delete_room(room)
+                continue
+            if room.panel_on and time.monotonic() - room.last_full >= PANEL_RESEND_SECONDS:
+                spawn(self.render(room, resend=True))
         # rooms left behind by a restart: empty, and one of our bots has owner rights on them
         ours = {bot.user.id for bot in self.workers if bot.user}
         for guild in self.parent.guilds:
@@ -550,6 +561,7 @@ class Hub:
                         pass
             room.control = await channel.send(file=file(), view=ButtonsView(self, room, ROOM_ROWS, channel.guild))
             room.music = await channel.send(view=ButtonsView(self, room, MUSIC_ROWS, channel.guild))
+            room.last_full = time.monotonic()
 
     async def text_command(self, message):
         content = message.content.strip()
@@ -565,7 +577,7 @@ class Hub:
         except discord.HTTPException:
             pass
         await message.channel.send("اللوحة شغالة." if room.panel_on else "تم إيقاف تحديث اللوحة.",
-                                   delete_after=4)
+                                   delete_after=1)
         if room.panel_on:
             spawn(self.render(room, resend=True))
         return True
@@ -579,6 +591,10 @@ class Hub:
         embed.add_field(name="بواسطة", value=requester.mention if requester else "تلقائي")
         embed.add_field(name="البوت", value=f"خانة #{slot}")
         embed.add_field(name="الروم", value=channel.name)
+        embed.add_field(name="المصدر", value={
+            "yt": "يوتيوب", "sc": "ساوند كلاود", "sp": "سبوتيفاي (شغالة من يوتيوب/ساوند كلاود)",
+            "link": "رابط مباشر",
+        }.get(track.get("source"), track.get("source") or "-"))
         if track.get("thumbnail"):
             embed.set_thumbnail(url=track["thumbnail"])
         await target.send(embed=embed)
@@ -596,14 +612,14 @@ ROOM_ROWS = [
      ("untrust", ["untrust"], "➖"), ("ban", ["ban"], "⛔")],
     [("unban", ["unban"], "✅"), ("invite", ["invite"], "📥"), ("clear", ["clear_chat"], "🗑"),
      ("mute_all", ["mute_all"], "🔇"), ("unmute_all", ["unmute_all"], "🎙")],
-    [("notice", ["label", "notice", "warning"], "⚠"), ("info", ["info", "information"], "ℹ"),
-     ("kick", ["kick"], "👢"), ("reset_avatar", ["bot"], "🤖"), ("delete", ["exit"], "🚪")],
+    [("notice", ["label", "notice", "warning"], "⚠"), ("info", ["none", "info", "information"], "ℹ"),
+     ("kick", ["ban", "kick"], "👢"), ("reset_avatar", ["bot"], "🤖"), ("delete", ["exit"], "🚪")],
 ]
 MUSIC_ROWS = [
     [("search", ["1_"], "▶"), ("pause", ["3_"], "⏸"), ("next", ["10_"], "⏭")],
     [("stop", ["2_"], "⏹"), ("prev", ["11_"], "⏮"), ("loop", ["loop"], "🔁")],
     [("forward", ["5_"], "⏩"), ("back", ["4_"], "⏪"), ("shuffle", ["smartautoplay"], "🔀")],
-    [("queue", ["12_"], "📜"), ("autoplay", ["autoplay"], "✨"),
+    [("queue", ["12_"], "📜"), ("autoplay", ["autoplay"], "🧠"),
      ("vol_down", ["10_low"], "🔉"), ("vol_up", ["10raf"], "🔊")],
 ]
 ROOM_BUTTONS = [b for row in ROOM_ROWS for b in row]
@@ -690,15 +706,25 @@ async def room_action(hub, room, action, interaction):
             await change_permissions(channel, everyone, send_messages=not value)
             text = "الشات مقفول." if value else "الشات مفتوح."
     elif action == "sleep":
-        if room.sleeper and not room.sleeper.done():
-            room.sleeper.cancel()
-            room.sleeper, text = None, "اتلغى مؤقت النوم."
+        # Discord gives bots no way to flag a member's client as AFK; this is the
+        # closest a bot can do: lock the room and mark it with a moon in the name.
+        if room.sleep_name is not None:
+            room.locked = False
+            await change_permissions(channel, everyone, connect=True)
+            try:
+                await channel.edit(name=room.sleep_name)
+            except discord.HTTPException:
+                pass
+            room.sleep_name, text = None, "رجع الروم زي ما كان."
         else:
-            async def later():
-                await asyncio.sleep(1800)
-                await hub.delete_room(room)
-
-            room.sleeper, text = spawn(later()), "الروم هيتقفل بعد 30 دقيقة."
+            room.sleep_name = channel.name
+            room.locked = True
+            await change_permissions(channel, everyone, connect=False)
+            try:
+                await channel.edit(name=f"🌙 {channel.name}"[:100])
+            except discord.HTTPException:
+                pass
+            text = "الروم مقفول، وصاحبو في وضع السكون."
     elif action == "clear":
         keep = {m.id for m in (room.control, room.music) if m}
         deleted = await channel.purge(limit=200, check=lambda m: m.id not in keep)
@@ -720,15 +746,19 @@ async def room_action(hub, room, action, interaction):
         text = f"{'ميوت' if mute else 'فك ميوت'}: {done} عضو."
     elif action == "info":
         player = room.bot.player
-        text = "\n".join([
-            f"👑 المالك: <@{room.owner_id}>",
-            f"👥 الأعضاء: {len(humans(hub.parent.get_channel(room.id)))}",
-            f"🔒 {'مقفول' if room.locked else 'مفتوح'} | {'مخفي' if room.hidden else 'ظاهر'} | "
-            f"الشات {'مقفول' if room.chat_locked else 'مفتوح'}",
-            f"🎵 {player.current['title'] if player.current else 'ما في أغنية شغالة'}",
-            f"🔊 {int(player.volume * 100)}%",
-        ])
-        await say(interaction, text, 15)
+        owner = interaction.guild.get_member(room.owner_id)
+        embed = discord.Embed(title=channel.name, color=COLOR)
+        if owner:
+            embed.set_author(name=owner.display_name, icon_url=owner.display_avatar.url)
+        embed.add_field(name="الأعضاء", value=str(len(humans(hub.parent.get_channel(room.id)))))
+        embed.add_field(name="الحالة",
+                        value=f"{'مقفول' if room.locked else 'مفتوح'} - "
+                              f"{'مخفي' if room.hidden else 'ظاهر'} - "
+                              f"الشات {'مقفول' if room.chat_locked else 'مفتوح'}")
+        embed.add_field(name="الصوت", value=f"{int(player.volume * 100)}%")
+        embed.add_field(name="الأغنية الحالية",
+                        value=player.current["title"] if player.current else "لا توجد", inline=False)
+        await say(interaction, embed=embed, seconds=6)
         return
     elif action == "reset_avatar":
         bot = room.bot
@@ -738,7 +768,7 @@ async def room_action(hub, room, action, interaction):
         await bot.rejoin(bot.get_channel(room.id))
         text = "رجع شكل البوت الأصلي."
     else:  # delete
-        await say(interaction, "جاري حذف الروم...", 2)
+        await say(interaction, "جاري حذف الروم...")
         await hub.delete_room(room)
         return
     await say(interaction, text)
@@ -803,11 +833,11 @@ async def music_action(hub, room, action, interaction):
         changed = False
     else:  # queue
         lines = [f"{i}. {t['title'][:60]}" for i, t in enumerate(player.queue[:15], 1)]
-        await say(interaction, "\n".join(lines) or "القائمة فاضية.", 15)
+        await say(interaction, "\n".join(lines) or "القائمة فاضية.", seconds=6)
         return
     if changed:
         hub.refresh(room)
-    await say(interaction, text, 3)
+    await say(interaction, text)
 
 
 # ---------------------------------------------------------------- forms and lists
@@ -866,19 +896,18 @@ class MemberPicker(discord.ui.View):
                 done.append(member.mention)
             except discord.HTTPException as exc:
                 print("[MEMBER ACTION FAILED]", action, exc, flush=True)
-        text = f"✅ {PICKERS[action]}: {' '.join(done)}" if done else "ما في عضو ينطبق عليه."
-        await interaction.edit_original_response(content=text[:1900], view=None, delete_after=4)
+        text = f"{PICKERS[action]}: {' '.join(done)}" if done else "ما في عضو ينطبق عليه."
+        await interaction.edit_original_response(content=text[:1900], view=None, delete_after=1)
 
 
 class SongPicker(discord.ui.View):
-    ICONS = {"sp": "🟢", "yt": "🔴", "sc": "🟠", "link": "🔗"}
-
-    def __init__(self, hub, room, tracks):
+    def __init__(self, hub, room, guild, tracks):
         super().__init__(timeout=90)
         self.hub, self.room, self.tracks = hub, room, tracks
+        icon = emoji_for(hub, guild, "music", ["music"], "🎵")
         self.select = discord.ui.Select(placeholder="اختر الأغنية", options=[
             discord.SelectOption(
-                label=t["title"][:100] or "بدون عنوان", value=str(i), emoji=self.ICONS[t["source"]],
+                label=t["title"][:100] or "بدون عنوان", value=str(i), emoji=icon,
                 description=f"{t['uploader'][:80]} • {clock(t['duration'])}"[:100])
             for i, t in enumerate(tracks[:25])])
         self.select.callback = self.chosen
@@ -888,13 +917,13 @@ class SongPicker(discord.ui.View):
         if not allowed(self.hub, self.room, interaction.user.id, "search"):
             await say(interaction, "لصاحب الروم فقط.")
             return
-        await interaction.response.edit_message(content="⏳ جاري التشغيل...", view=None)
+        await interaction.response.edit_message(content="جاري التشغيل...", view=None)
         index = int(self.select.values[0])
         bot = self.room.bot
         bot.player.queue = self.tracks[index + 1:]
         ok = await bot.play(self.room, self.tracks[index], interaction.user)
-        text = f"🎵 {self.tracks[index]['title'][:100]}" if ok else "ما قدرت أشغلها، جرب نتيجة تانية."
-        await interaction.edit_original_response(content=text, delete_after=4)
+        text = self.tracks[index]["title"][:100] if ok else "ما قدرت أشغلها، جرب نتيجة تانية."
+        await interaction.edit_original_response(content=text, delete_after=1)
 
 
 class TextModal(discord.ui.Modal):
@@ -922,10 +951,11 @@ class TextModal(discord.ui.Modal):
                 await say(interaction, "ما لقيت نتايج.")
             elif search.is_url(value):
                 ok = await room.bot.play(room, results[0], interaction.user)
-                await say(interaction, "🎵 شغال." if ok else "ما قدرت أشغل الرابط.")
+                await say(interaction, "شغال." if ok else "ما قدرت أشغل الرابط.")
             else:
-                await interaction.followup.send("🎵 النتايج:", view=SongPicker(hub, room, results),
-                                                ephemeral=True, delete_after=90, wait=True)
+                await interaction.followup.send(
+                    "النتايج:", view=SongPicker(hub, room, interaction.guild, results),
+                    ephemeral=True, delete_after=90, wait=True)
         elif action == "rename":
             try:   # Discord allows 2 renames per 10 minutes per channel
                 await asyncio.wait_for(channel.edit(name=value or "روم"), 5)
