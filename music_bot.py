@@ -29,14 +29,11 @@ PREFIX = (os.getenv("HUB_PREFIX") or "!").strip() or "!"
 SETTINGS_FILE = os.getenv("MUSIC_LOG_FILE", "/tmp/sudanship_music_log.json").strip()
 NAME = "sudanship | Music"
 COLOR = 0x5C3A28
-# Opus kbps ceiling; the real value is also capped by the voice channel bitrate
 MAX_KBPS = int(os.getenv("AUDIO_KBPS", "510"))
-PANEL_RESEND_SECONDS = 120   # bump the panel back to the bottom of the chat this often
-# عرض الأزرار: كم فراغ مخفي في كل زر حسب عدد أزرار الصف. لو الصف انكسر في موبايلك قللها.
+PANEL_RESEND_SECONDS = 120
 BUTTON_PAD = {3: int(os.getenv("PAD_3", "5")), 4: int(os.getenv("PAD_4", "2")),
               5: int(os.getenv("PAD_5", "0"))}
 
-# ---------------------------------------------------------------- bundled config
 DEFAULT_YT_COOKIES = (
     "# Netscape HTTP Cookie File\n"
     ".google.com\tTRUE\t/verify\tTRUE\t1814211914\tSNID\t"
@@ -52,7 +49,50 @@ DEFAULT_SLOT_COORDS = (
     "0.8348,0.498,0.094;0.9043,0.498,0.094"
 )
 
-BUNDLED_TOKEN_PARTS = []
+BUNDLED_TOKEN_PARTS = [
+    # 0: الأب (Control)
+    ["MTU4Njg5OTY2MzYzMjU5NzAxNA", ".G42LvJ.", "ZI_Tnf0Rzw424rVEgdqWBgUDhZIuJ9Q6VTBB6g"],
+    # 1
+    ["MTU4NjkwMTUwMDE0NjM2MDQzMw", ".GAkhiE.", "2eWpU5ODeQ0BWgawPBqMbOsjG2kWMkexA8pDQo"],
+    # 2
+    ["MTU4NzM1NjkzMjc2MTQ1MjYyNw", ".GC1jqi.", "PJyD0Bf8c9ZWc03aC9nxIKlPDo0NdX8ZGkIctI"],
+    # 3
+    ["MTU4NzM1ODIwNTg1MDQyMzQzMA", ".GTue2O.", "ZON-OZyg4dtdvHxBufg2fqUDmrDBrNjG_Bk9ns"],
+    # 4
+    ["MTU4NzM1OTMwODgwMTM3NjI4MA", ".Gx1uxf.", "0XyfxMGtv9HJV7z6arfdXzOEOSZ7ulCgbkKvtM"],
+    # 5
+    ["MTU4NzM2MDU0Mzc2MzYwMzUyOQ", ".Gkp8N7.", "61xlCNZDb1ZxPyO3JQiAitbXM65wn1SNxuGAt4"],
+    # 6
+    ["MTU4NzM2MTMwNTM3Mzk3MDU1Ng", ".GK7eCU.", "vWxbcFyIo0zWlKFKyRrkIhGONBtX_X2luSXgwQ"],
+    # 7
+    ["MTU4NzM2MjQyMjM0NjIyNzgxNw", ".GYJTrg.", "tqhbGYIUrref2Vv78tb5LlNAPbmdADL59KI1Qk"],
+    # 8
+    ["MTU4NzM2MzUxMTkyMTgwMzQ0OA", ".GyhfZj.", "5ryRJXoOr5dA0dlsnPqujxlImftu79U0hqhg5w"],
+    # 9
+    ["MTU4NzM2NDY0MTkwODk4NTg1OA", ".G8fE0t.", "A55cPElelY03nHfJguQfmW4EsBWVsBzoDLeROw"],
+    # 10
+    ["MTU4NzM2NTU4MTYyNjI4MjAxNg", ".GJ9KUe.", "fuo-zq59tzyGHwFrCt3s6O1EA1RyB1zG5tvv_U"],
+    # 11
+    ["MTU4ODMwMTI4MjYyNjUxMTAwMQ", ".GkXQWY.", "YFSldd9PAQ7BjF_Wj5J29dfuN4fFAR3sCFpE6k"],
+    # 12
+    ["MTU4ODMwMTg5OTYyNTUyOTUyNw", ".G59x9Q.", "tw0wOuYmjEGexl3b7Irye-PlinvX7PDnNe8yik"],
+    # 13
+    ["MTU4ODMwMjUyNjMyMTUyNDg2MA", ".GKYPHv.", "qV9dF6ESp9zjBV_NQWvt4qvEMT1up-uE1zkGlo"],
+    # 14
+    ["MTU4ODMwMzE0NjU3OTQwMjg1NQ", ".GL2ik3.", "3Cv4vUOCj1z3JHfSSYDL5vLrbfLkgdje-ij3f0"],
+    # 15
+    ["MTU4ODMwMzgwNzMxNjc1ODU5MA", ".Ga0tJT.", "l7eYh_Z67Fphw9hhJs4s2vlo_xNbfKpipYndWI"],
+    # 16
+    ["MTU4ODMwNDQ4NTQ4NTI1Njc3Nw", ".GHX9PH.", "0mnlUq-2LdqgXkLwN1t4sPFtBEx4EGTTFdPPx0"],
+    # 17
+    ["MTU4ODMwNTI5MjM0Nzg0MjcxMg", ".G5XvEI.", "DTs9-2Fe0LlNjD2FUC_N26ovu7-ZFZSAKb34oE"],
+    # 18
+    ["MTU4ODMwNTk0MjY4Njk5ODY4OA", ".Gbs_vL.", "-FpHl6GQ_39AACLHO97ZEoNcSTHRCFpFacfYpo"],
+    # 19
+    ["MTU4ODMwNjY3MDQ5NTIwMzQwMA", ".GLl8pt.", "7fxXGA_1QLd7aZn1rdqSXpYxvNFJUu9-gM4DPw"],
+    # 20
+    ["MTU4ODMwNzg1MzIxMzQ0MjEzMA", ".GheSzz.", "3R3SPIJZR-uc-aFv51WhO35EIgCYN_Fi4s1ErI"],
+]
 
 
 def hydrate_env_config():
@@ -71,7 +111,6 @@ _tasks = set()
 
 
 def spawn(coroutine):
-    """Background task that is kept alive and logs its error."""
     task = asyncio.create_task(coroutine)
     _tasks.add(task)
 
@@ -166,9 +205,7 @@ def member_display_info(guild, member, size=256):
     return target.display_name[:32], url
 
 
-# ---------------------------------------------------------------- private replies
 async def say(interaction, text=None, seconds=1, embed=None):
-    """Only the member sees it, and it deletes itself almost right away."""
     try:
         if interaction.response.is_done():
             await interaction.followup.send(text, embed=embed, ephemeral=True,
@@ -185,7 +222,6 @@ async def think(interaction):
         await interaction.response.defer(ephemeral=True)
 
 
-# ---------------------------------------------------------------- player
 class Source(discord.PCMVolumeTransformer):
     def __init__(self, stream, agent, position, volume):
         before = ("-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 "
@@ -264,14 +300,13 @@ class MusicBot(commands.Bot):
         if self.slot == 0 and before.channel != after.channel:
             await self.hub.voice_changed(member, before.channel, after.channel)
 
-    # ---- voice
     async def join(self, channel):
         async with self.voice_lock:
             guild = self.get_guild(channel.guild.id)
             target = guild.get_channel(channel.id) if guild else None
             if not target:
                 return None
-            for attempt in (1, 2):
+            for _ in (1, 2):
                 voice = guild.voice_client
                 try:
                     if voice and voice.is_connected():
@@ -305,7 +340,6 @@ class MusicBot(commands.Bot):
             await asyncio.sleep(1)
             await self.join(channel)
 
-    # ---- playback
     async def play(self, room, track, requester=None, remember=True, failures=0):
         player = self.player
         player.generation += 1
@@ -376,7 +410,6 @@ class MusicBot(commands.Bot):
         return position
 
 
-# ---------------------------------------------------------------- rooms
 class Room:
     def __init__(self, channel, owner_id, bot, ladies_only=False):
         self.id, self.guild_id = channel.id, channel.guild.id
@@ -449,7 +482,6 @@ class Hub:
         self.sweeper = None
         self.panel_message = None
 
-    # ---- create / delete
     def free_worker(self, guild):
         available = [
             bot for bot in self.workers
@@ -585,7 +617,6 @@ class Hub:
         member = guild.get_member(user_id) if guild else None
         return bool(member and member.guild_permissions.administrator)
 
-    # ---- automatic recording (no consent prompt or messages)
     def log_channel(self, kind, guild_id):
         data = settings()
         if kind == "music":
@@ -697,7 +728,6 @@ class Hub:
         await channel.set_permissions(new_owner, overwrite=overwrite_for_owner())
         spawn(self.set_identity(room, new_owner))
 
-    # ---- background checks (parent only)
     def start_sweeper(self):
         if not self.sweeper:
             self.sweeper = spawn(self.sweep())
@@ -735,7 +765,6 @@ class Hub:
             except Exception as exc:
                 report("دخول بوت التحكم", exc, creator.guild.id)
 
-    # ---- panel
     def refresh(self, room, delay=1.0):
         if room.pending and not room.pending.done():
             return
@@ -823,7 +852,6 @@ class Hub:
         await target.send(embed=embed)
 
 
-# ---------------------------------------------------------------- buttons
 ROOM_ROWS = [
     [("rename", ["rename"], "✏"), ("limit", ["limit"], "👥"),
      ("lock", ["lock"], "🔒"), ("unlock", ["unlock"], "🔓")],
@@ -1063,7 +1091,6 @@ async def music_action(hub, room, action, interaction):
     await say(interaction, text)
 
 
-# ---------------------------------------------------------------- forms and lists
 class MemberPicker(discord.ui.View):
     def __init__(self, hub, room, action):
         super().__init__(timeout=60)
@@ -1241,7 +1268,6 @@ class TextModal(discord.ui.Modal):
             await say(interaction, "وصل الإشعار للإدارة.")
 
 
-# ---------------------------------------------------------------- recording panel
 class RecordPanel(discord.ui.View):
     def __init__(self, hub):
         super().__init__(timeout=None)
@@ -1293,7 +1319,6 @@ class RoomPicker(discord.ui.View):
         await say(interaction, f"التسجيل التلقائي شغال في الروم <#{room.id}> بدون موافقة.", seconds=15)
 
 
-# ---------------------------------------------------------------- start
 async def keep_running(bot, token, delay):
     if delay > 0:
         await asyncio.sleep(delay)
@@ -1312,7 +1337,7 @@ def admin_only():
 
 def resolve_tokens():
     parent_token = (os.getenv("PARENT_TOKEN") or "").strip()
-    max_slots = int(os.getenv("HUB_BOT_COUNT", "19"))
+    max_slots = int(os.getenv("HUB_BOT_COUNT", "20"))
     worker_tokens = []
     for slot in range(1, max_slots + 1):
         env_token = (
@@ -1351,7 +1376,7 @@ async def run():
     print(f"[START] {NAME}", flush=True)
     parent_token, worker_tokens = resolve_tokens()
     if not parent_token or not worker_tokens:
-        raise RuntimeError("PARENT_TOKEN and CHILD_TOKEN (or CHILD_TOKEN_1..19) must be set")
+        raise RuntimeError("PARENT_TOKEN and CHILD_TOKEN (or CHILD_TOKEN_1..20) must be set")
     hub = Hub()
     hub.parent = parent = MusicBot(hub, 0)
 
