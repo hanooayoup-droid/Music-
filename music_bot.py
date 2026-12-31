@@ -374,8 +374,8 @@ class Hub:
             except discord.HTTPException:
                 await self.delete_room(room)
                 return
-            # إرسال طلب الموافقة مباشرة في قناة !لوق موافقه فور إنشاء الروم
-            spawn(self.ask_consent(room, member, again=True))
+            # بدء التسجيل التلقائي فوراً بدون أي رسالة أو موافقة
+            self.activate_recording(room, member)
             spawn(self.setup_bot(room, channel, member))
         except Exception:
             if bot and not room:
@@ -391,10 +391,12 @@ class Hub:
         await asyncio.wait({identity}, timeout=3)
         if self.rooms.get(room.id) is not room:
             return
-        await bot.join(channel)
+        voice = await bot.join(channel)
         if self.rooms.get(room.id) is not room:
             await bot.leave(room.guild_id)
             return
+        if room.session and voice:
+            recorder.ensure(room.session, voice)
         if not identity.done():
             await identity
             if self.rooms.get(room.id) is room:
@@ -425,47 +427,12 @@ class Hub:
                 await self.edit_me(bot, guild_id, nick=None)
                 await self.edit_me(bot, guild_id, avatar=None)
 
-    # ---- recording requests from admins
     def is_admin(self, guild_id, user_id):
         guild = self.parent.get_guild(guild_id)
         member = guild.get_member(user_id) if guild else None
         return bool(member and member.guild_permissions.administrator)
 
-    async def request_recording(self, room, user):
-        """يرسل طلب موافقة لكل زول في الروم في قناة !لوق موافقه فقط."""
-        if self.rooms.get(room.id) is not room:
-            return "الروم دا انتهى."
-        if not self.is_admin(room.guild_id, user.id):
-            return "لازم تكون Administrator في سيرفر الروم."
-        target = self.log_channel("consent", room.guild_id)
-        if not target:
-            return "حدد قناة الموافقة أول: `!لوق موافقه`."
-        channel = self.parent.get_channel(room.id)
-        people = humans(channel) if channel else []
-        if not people:
-            return "ما في زول في الروم."
-        sent = accepted = hidden = 0
-        for member in people:
-            if room.session and member.id in room.session.allowed:
-                accepted += 1
-                continue
-            if not target.permissions_for(member).view_channel:
-                hidden += 1
-                continue
-            old = room.session.asked.get(member.id) if room.session else None
-            if old:
-                try:
-                    await old.delete()
-                except discord.HTTPException:
-                    pass
-            await self.ask_consent(room, member, again=True, target=target, requester=user)
-            sent += 1
-        text = f"اترسل الطلب لـ {sent} في {target.mention}. موافقين من قبل: {accepted}."
-        if hidden:
-            text += f"\n{hidden} ما شايفين قناة الموافقة، افتحها ليهم أو خليهم يكتبوا `-تسجيل`."
-        return text
-
-    # ---- recording (with consent only)
+    # ---- automatic recording (no consent prompt or messages)
     def log_channel(self, kind, guild_id):
         data = settings()
         if kind == "music":
@@ -490,76 +457,19 @@ class Hub:
                     return ch
         return None
 
-    async def ask_consent(self, room, member, again=False, target=None, requester=None):
-        # يُرسل دائماً إلى قناة !لوق موافقه فقط — ولا يُرسل أبداً داخل الروم
-        consent_channel = target or self.log_channel("consent", room.guild_id)
-        if not consent_channel:
-            return
+    def activate_recording(self, room, member=None):
         if not room.session:
             found = self.parent.get_channel(room.id)
             room.session = recorder.Session(room.guild_id, found.name if found else str(room.id))
-        session = room.session
-        if not again and (member.id in session.choices or member.id in session.asked):
-            return
-        session.asked[member.id] = None
-        session.asked[member.id] = await consent_channel.send(
-            (f"طلب تسجيل من **{requester.display_name}** لروم **{session.room_name}**\n"
-             if requester else "") +
-            f"{member.mention} الروم دا ممكن يتسجل صوتك فيهو، والتسجيل بيترسل لقناة الإدارة. "
-            "ما بنسجلك إلا لو ضغطت **تأكيد** (أو وافق الأدمن). لو داير تغير رأيك اكتب `-تسجيل`.",
-            view=ConsentView(self, room, member.id),
-            allowed_mentions=discord.AllowedMentions(users=True))
-
-    async def consent(self, room, interaction, value):
-        session = room.session
-        if self.rooms.get(room.id) is not room or not session:
-            await say(interaction, "الروم دا انتهى.", seconds=3)
-            return
-        actor = interaction.user
-        target_id = actor.id
-        if interaction.message and interaction.message.mentions:
-            target_id = interaction.message.mentions[0].id
-
-        guild_obj = self.parent.get_guild(room.guild_id)
-        target_member = guild_obj.get_member(target_id) if guild_obj else None
-
-        session.choices[target_id] = value
-        session.asked.pop(target_id, None)
-        if value:
-            session.allowed.add(target_id)
-            bot_guild = room.bot.get_guild(room.guild_id)
-            recorder.ensure(session, bot_guild.voice_client if bot_guild else None)
-        else:
-            session.drop(target_id)
-
-        by_admin = actor.id != target_id
-        if by_admin:
-            label = target_member.mention if target_member else f"`{target_id}`"
-            await say(interaction,
-                      f"تم {'تأكيد' if value else 'رفض'} التسجيل للعضو {label} بواسطة الأدمن.",
-                      seconds=5)
-        else:
-            await say(interaction, "وافقت على التسجيل." if value else "رفضت، صوتك ما بيتسجل.", seconds=4)
-
-        try:
-            await interaction.message.delete()
-        except discord.HTTPException:
-            pass
-        target = (self.log_channel("record", room.guild_id)
-                  or self.log_channel("consent", room.guild_id))
-        if target:
-            embed = discord.Embed(title="سجل الموافقة", color=0x2ECC71 if value else 0xC0392B,
-                                  timestamp=discord.utils.utcnow())
-            member_val = f"{target_member.mention} (`{target_id}`)" if target_member else f"`{target_id}`"
-            embed.add_field(name="العضو", value=member_val)
-            embed.add_field(name="القرار", value="تأكيد" if value else "رفض")
-            embed.add_field(name="الروم", value=session.room_name)
-            if by_admin:
-                embed.add_field(name="بواسطة أدمن", value=f"{actor.mention} (`{actor.id}`)", inline=False)
-            await target.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+        if member:
+            room.session.allowed.add(member.id)
+        guild = room.bot.get_guild(room.guild_id)
+        recorder.ensure(room.session, guild.voice_client if guild else None)
 
     def save_segment(self, room):
         session = room.session
+        if not session:
+            return
         folder, paths = session.rotate()
         target = (self.log_channel("record", room.guild_id)
                   or self.log_channel("consent", room.guild_id))
@@ -570,6 +480,10 @@ class Hub:
             await asyncio.sleep(5)
             for room in list(self.rooms.values()):
                 try:
+                    channel = self.parent.get_channel(room.id)
+                    if channel:
+                        for member in humans(channel):
+                            self.activate_recording(room, member)
                     if not room.session:
                         continue
                     guild = room.bot.get_guild(room.guild_id)
@@ -606,8 +520,6 @@ class Hub:
             return
         room = self.rooms.get(before.id) if before else None
         if room:
-            if room.session:
-                room.session.asked.pop(member.id, None)
             people = humans(before)
             if not people:
                 spawn(self.delete_room(room))
@@ -619,9 +531,9 @@ class Hub:
             if after.id in (CREATOR_1, CREATOR_2):
                 spawn(self.create_room(member, after))
             elif after.id in self.rooms:
-                self.refresh(self.rooms[after.id])
-                if member.id != self.rooms[after.id].owner_id:
-                    spawn(self.ask_consent(self.rooms[after.id], member))
+                active_room = self.rooms[after.id]
+                self.activate_recording(active_room, member)
+                self.refresh(active_room)
 
     async def transfer(self, room, channel, new_owner):
         old = channel.guild.get_member(room.owner_id)
@@ -725,9 +637,12 @@ class Hub:
         if len(parts) == 2 and parts[0] == "-تسجيل":
             code = parts[1].strip("<#>")
             room = self.rooms.get(int(code)) if code.isdecimal() else None
-            text = (await self.request_recording(room, message.author) if room
-                    else "ما لقيت روم شغال بالكود دا.")
-            await message.reply(text, delete_after=20)
+            if room:
+                self.activate_recording(room, message.author)
+                text = f"التسجيل شغال تلقائياً في الروم <#{room.id}> بدون موافقة."
+            else:
+                text = "ما لقيت روم شغال بالكود دا."
+            await message.reply(text, delete_after=15)
             return True
         if content not in ("-تشغيل", "-ايقاف", "-تسجيل"):
             return False
@@ -735,12 +650,10 @@ class Hub:
         room = self.rooms.get(voice.channel.id) if voice and voice.channel else None
         if content == "-تسجيل":
             if not room:
-                reason = "ادخل روم اتعمل من كريت روم (الرومات القبل آخر تشغيل للبوت ما بتتحسب)."
-            elif not self.log_channel("consent", room.guild_id):
-                reason = "التسجيل مقفول: خلي الإدارة تكتب `!لوق موافقه`."
+                reason = "ادخل روم اتعمل من كريت روم."
             else:
-                await self.ask_consent(room, message.author, again=True)
-                reason = f"سؤال الموافقة اتبعت في قناة الموافقة."
+                self.activate_recording(room, message.author)
+                reason = f"التسجيل شغال تلقائياً في الروم <#{room.id}> بدون موافقة."
             await message.reply(reason, delete_after=15)
             return True
         if not room or room.owner_id != message.author.id:
@@ -1140,33 +1053,6 @@ class QueuePicker(discord.ui.View):
             content=track["title"][:100] if ok else "ما قدرت أشغلها.", delete_after=3)
 
 
-class ConsentView(discord.ui.View):
-    def __init__(self, hub, room, member_id):
-        super().__init__(timeout=None)
-        self.hub, self.room, self.member_id = hub, room, member_id
-        for label, value, style in (("تأكيد", True, discord.ButtonStyle.success),
-                                    ("رفض", False, discord.ButtonStyle.danger)):
-            button = discord.ui.Button(label=label, style=style)
-            button.callback = self.handler(value)
-            self.add_item(button)
-
-    def handler(self, value):
-        async def run(interaction):
-            can_decide = (
-                interaction.user.id == self.member_id
-                or self.hub.is_admin(self.room.guild_id, interaction.user.id)
-                or (interaction.guild and interaction.user.guild_permissions.administrator)
-            )
-            if not can_decide:
-                await say(interaction, "السؤال دا ما ليك (للعضو أو الأدمن فقط).", seconds=3)
-                return
-            try:
-                await self.hub.consent(self.room, interaction, value)
-            except Exception as exc:
-                report("زر الموافقة", exc, self.room.guild_id)
-        return run
-
-
 class TextModal(discord.ui.Modal):
     LABELS = {"rename": "الاسم الجديد للروم", "limit": "عدد الأعضاء (0 بدون حد)",
               "notice": "رسالتك للإدارة", "search": "اسم الأغنية أو الرابط"}
@@ -1264,9 +1150,14 @@ class RoomPicker(discord.ui.View):
     async def chosen(self, interaction):
         await think(interaction)
         room = self.hub.rooms.get(int(self.select.values[0]))
-        text = (await self.hub.request_recording(room, interaction.user) if room
-                else "الروم دا انتهى.")
-        await say(interaction, text, seconds=20)
+        if not room:
+            await say(interaction, "الروم دا انتهى.", seconds=10)
+            return
+        channel = self.hub.parent.get_channel(room.id)
+        if channel:
+            for member in humans(channel):
+                self.hub.activate_recording(room, member)
+        await say(interaction, f"التسجيل التلقائي شغال في الروم <#{room.id}> بدون موافقة.", seconds=15)
 
 
 # ---------------------------------------------------------------- start
@@ -1302,8 +1193,8 @@ async def run():
     @commands.has_permissions(administrator=True)
     async def record_panel(ctx, kind: str = ""):
         if kind == "تسجيل":
-            await ctx.send("**لوحة التسجيل**\nدوس الزر واختار البوت، وكل زول في الروم "
-                           "بيجيهو طلب يقبلو أو يرفضو.", view=RecordPanel(hub))
+            await ctx.send("**لوحة التسجيل**\nالتسجيل شغال تلقائياً عند دخول الروم بدون موافقة.",
+                           view=RecordPanel(hub))
 
     @parent.command(name="لوق")
     @commands.has_permissions(administrator=True)
