@@ -98,7 +98,14 @@ def clock(seconds):
 
 
 def worker_nick(slot):
-    return f"music {slot}"[:32]
+    return f"Bot {slot}"[:32]
+
+
+def member_avatar_url(guild, member, size=256):
+    guild_member = guild.get_member(member.id) if guild else None
+    target = guild_member or member
+    asset = target.guild_avatar or target.display_avatar
+    return asset.with_format("png").with_size(size).url
 
 
 # ---------------------------------------------------------------- private replies
@@ -399,7 +406,14 @@ class Hub:
             creator = bot.get_channel(CREATOR_1)
             if creator:
                 await bot.join(creator)
-                await asyncio.sleep(0.4)
+                await asyncio.sleep(0.35)
+
+    async def return_worker_to_creator(self, bot, guild_id):
+        if bot.busy:
+            return
+        creator = bot.get_channel(CREATOR_1)
+        if creator:
+            await bot.join(creator)
 
     async def create_room(self, member, creator):
         if member.id in self.creating:
@@ -453,6 +467,7 @@ class Hub:
         voice = await bot.join(channel)
         if self.rooms.get(room.id) is not room:
             await bot.leave(room.guild_id)
+            spawn(self.return_worker_to_creator(bot, room.guild_id))
             return
         if room.session and voice:
             recorder.ensure(room.session, voice)
@@ -463,7 +478,8 @@ class Hub:
 
     async def set_identity(self, room, member):
         bot = room.bot
-        url = member.display_avatar.with_format("png").with_size(256).url
+        guild = bot.get_guild(room.guild_id)
+        url = member_avatar_url(guild, member, size=256)
         data = await thread(download, url)
         async with bot.identity_lock:
             if self.rooms.get(room.id) is not room:
@@ -569,6 +585,7 @@ class Hub:
         await room.bot.leave(room.guild_id)
         room.bot.busy = False
         spawn(self.reset_identity(room.bot, room.guild_id))
+        spawn(self.return_worker_to_creator(room.bot, room.guild_id))
 
     async def voice_changed(self, member, before, after):
         key = (member.guild.id, member.id)
@@ -586,6 +603,7 @@ class Hub:
                 if member.id == room.owner_id:
                     spawn(self.transfer(room, before, people[0]))
                 self.refresh(room)
+                spawn(self.bounce_bot_on_member_leave(room, before))
         if after:
             if after.id in (CREATOR_1, CREATOR_2):
                 spawn(self.create_room(member, after))
@@ -593,6 +611,16 @@ class Hub:
                 active_room = self.rooms[after.id]
                 self.activate_recording(active_room, member)
                 self.refresh(active_room)
+
+    async def bounce_bot_on_member_leave(self, room, channel):
+        bot = room.bot
+        creator = bot.get_channel(CREATOR_1)
+        if not creator:
+            return
+        await bot.join(creator)
+        await asyncio.sleep(1.5)
+        if self.rooms.get(room.id) is room and humans(self.parent.get_channel(room.id) or channel):
+            await bot.join(bot.get_channel(room.id))
 
     async def transfer(self, room, channel, new_owner):
         old = channel.guild.get_member(room.owner_id)
@@ -638,6 +666,14 @@ class Hub:
                 await creator.connect(timeout=20, reconnect=True)
             except Exception as exc:
                 report("دخول بوت التحكم", exc, creator.guild.id)
+        for bot in sorted(self.workers, key=lambda b: b.slot)[:10]:
+            if bot.busy or not bot.is_ready():
+                continue
+            worker_creator = bot.get_channel(CREATOR_1)
+            guild = bot.get_guild(creator.guild.id) if creator else None
+            voice = guild.voice_client if guild else None
+            if worker_creator and (not voice or not voice.channel or voice.channel.id != CREATOR_1):
+                await bot.join(worker_creator)
 
     # ---- panel
     def refresh(self, room, delay=1.0):
@@ -661,7 +697,7 @@ class Hub:
                 return
             people = humans(members_channel)
             avatars = await asyncio.gather(*[
-                thread(download, m.display_avatar.with_format("png").with_size(64).url)
+                thread(download, member_avatar_url(members_channel.guild, m, size=64))
                 for m in people])
             player = room.bot.player
             voice = channel.guild.voice_client
@@ -875,7 +911,7 @@ async def room_action(hub, room, action, interaction):
         owner = interaction.guild.get_member(room.owner_id)
         embed = discord.Embed(title=channel.name, color=COLOR)
         if owner:
-            embed.set_author(name=owner.display_name, icon_url=owner.display_avatar.url)
+            embed.set_author(name=owner.display_name, icon_url=member_avatar_url(interaction.guild, owner, size=64))
         embed.add_field(name="الأعضاء", value=str(len(humans(hub.parent.get_channel(room.id)))))
         embed.add_field(name="الحالة",
                         value=f"{'مقفول' if room.locked else 'مفتوح'} - "
