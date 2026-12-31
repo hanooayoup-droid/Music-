@@ -18,6 +18,8 @@ from debuglog import report
 
 CREATOR_1 = int(os.getenv("CREATOR_CHANNEL_ID_1", "1588110744342241390"))
 CREATOR_2 = int(os.getenv("CREATOR_CHANNEL_ID_2", "1588109783070679250"))
+CATEGORY_1 = int(os.getenv("CATEGORY_ID_1", "0") or "0")
+CATEGORY_2 = int(os.getenv("CATEGORY_ID_2", "0") or "0")
 LADY_ROLE_NAMES = ("lady", "lady verified")
 PREFIX = (os.getenv("HUB_PREFIX") or "!").strip() or "!"
 SETTINGS_FILE = os.getenv("MUSIC_LOG_FILE", "/tmp/sudanship_music_log.json").strip()
@@ -342,6 +344,15 @@ def lady_roles(guild):
     return [r for r in guild.roles if r.name.strip().lower() in wanted]
 
 
+def category_for_creator(guild, creator):
+    explicit_id = CATEGORY_2 if creator.id == CREATOR_2 else CATEGORY_1
+    if explicit_id:
+        explicit = guild.get_channel(explicit_id)
+        if isinstance(explicit, discord.CategoryChannel):
+            return explicit
+    return creator.category
+
+
 async def change_permissions(channel, target, **values):
     overwrite = channel.overwrites_for(target)
     overwrite.update(**values)
@@ -389,9 +400,7 @@ class Hub:
             bot_member = guild.get_member(bot.user.id)
             if bot_member:
                 overwrites[bot_member] = overwrite_for_owner()
-            reference = guild.get_channel(CREATOR_2)
-            category = (reference if isinstance(reference, discord.CategoryChannel)
-                        else getattr(reference, "category", None) or creator.category)
+            category = category_for_creator(guild, creator)
             channel = await guild.create_voice_channel(
                 name=member.display_name[:100], category=category, overwrites=overwrites,
                 bitrate=int(guild.bitrate_limit), reason=f"room for {member}")
