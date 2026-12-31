@@ -123,8 +123,6 @@ class Source(discord.PCMVolumeTransformer):
             before += f' -user_agent "{agent}"'
         if position:
             before += f" -ss {position:.0f}"
-        # aresample=async smooths out the small timing drift that causes clicks/crackle
-        # on a live stream; -ar/-ac keep every track on the same format discord expects.
         super().__init__(discord.FFmpegPCMAudio(
             stream, before_options=before,
             options='-vn -loglevel error -ar 48000 -ac 2 -af "aresample=async=1:first_pts=0"'
@@ -217,7 +215,6 @@ class MusicBot(commands.Bot):
                 report("الخروج من الفويس", exc, guild_id)
 
     async def rejoin(self, channel):
-        """So the new name/avatar shows in the channel list for people outside."""
         guild = self.get_guild(channel.guild.id)
         voice = guild.voice_client if guild else None
         if voice and not voice.is_playing() and not voice.is_paused():
@@ -256,7 +253,7 @@ class MusicBot(commands.Bot):
             if generation == player.generation and player is self.player:
                 try:
                     asyncio.run_coroutine_threadsafe(self.finished(room, generation), self.loop)
-                except Exception as exc:   # loop closed, bot restarting, etc.
+                except Exception as exc:
                     report("بعد نهاية الأغنية", exc, room.guild_id)
 
         kbps = max(64, min(MAX_KBPS, (channel.bitrate or 96000) // 1000))
@@ -303,13 +300,13 @@ class Room:
         self.owner_id, self.bot = owner_id, bot
         self.locked = self.hidden = self.chat_locked = False
         self.trusted = set()
-        self.control = self.music = None      # the two panel messages
+        self.control = self.music = None
         self.panel_on = True
         self.born = self.last_full = time.monotonic()
         self.render_lock = asyncio.Lock()
         self.pending = None
-        self.session = None        # التسجيل بالموافقة
-        self.sleep_name = None     # set while the owner's "sleep" lock is on
+        self.session = None
+        self.sleep_name = None
 
 
 def overwrite_for_owner():
@@ -320,7 +317,6 @@ def overwrite_for_owner():
 
 
 async def change_permissions(channel, target, **values):
-    """Change only these permissions and keep the rest (lock stays locked etc.)."""
     overwrite = channel.overwrites_for(target)
     overwrite.update(**values)
     await channel.set_permissions(target, overwrite=overwrite)
@@ -332,7 +328,7 @@ class Hub:
         self.workers = []
         self.rooms = {}
         self.creating = set()
-        self.muted = set()      # (guild_id, member_id) muted by us
+        self.muted = set()
         self.sweeper = None
         self.panel_message = None
 
@@ -394,16 +390,15 @@ class Hub:
         if self.rooms.get(room.id) is not room:
             return
         await bot.join(channel)
-        if self.rooms.get(room.id) is not room:   # deleted while connecting
+        if self.rooms.get(room.id) is not room:
             await bot.leave(room.guild_id)
             return
-        if not identity.done():                   # slow change: leave and come back
+        if not identity.done():
             await identity
             if self.rooms.get(room.id) is room:
                 await bot.rejoin(channel)
 
     async def set_identity(self, room, member):
-        """Server nickname + server avatar of the bot = the owner."""
         bot = room.bot
         url = member.display_avatar.with_format("png").with_size(256).url
         data = await thread(download, url)
@@ -419,7 +414,7 @@ class Hub:
         if guild and guild.me:
             try:
                 await asyncio.wait_for(guild.me.edit(**values), 8)
-            except Exception as exc:   # Discord limits how often avatars change
+            except Exception as exc:
                 report("تغيير اسم/صورة البوت", exc, guild_id)
 
     async def reset_identity(self, bot, guild_id):
@@ -470,11 +465,34 @@ class Hub:
 
     # ---- recording (with consent only)
     def log_channel(self, kind, guild_id):
-        return self.parent.get_channel(settings().get(f"{kind}{guild_id}") or 0)
+        data = settings()
+        # 1) قناة محددة لنفس السيرفر
+        if kind == "music":
+            channel_id = data.get(str(guild_id)) or data.get("music_global") or 0
+        else:
+            channel_id = data.get(f"{kind}{guild_id}") or data.get(f"{kind}_global") or 0
+        if channel_id:
+            ch = self.parent.get_channel(int(channel_id))
+            if ch:
+                return ch
+        # 2) fallback: أي قناة محفوظة لنفس النوع في السيرفر الآخر (لأن البوت الأب داخل السيرفرين)
+        prefix = "music_guild_" if kind == "music" else kind
+        for k, v in data.items():
+            if not v:
+                continue
+            if kind == "music" and (k.startswith("music_guild_") or k.isdigit()):
+                ch = self.parent.get_channel(int(v))
+                if ch:
+                    return ch
+            elif k.startswith(prefix) and not k.endswith("_global"):
+                ch = self.parent.get_channel(int(v))
+                if ch:
+                    return ch
+        return None
 
     async def ask_consent(self, room, member, again=False, target=None, requester=None):
         if not self.log_channel("consent", room.guild_id):
-            return                              # التسجيل مقفول لحد ما الإدارة تحدد القناة
+            return
         if not room.session:
             found = self.parent.get_channel(room.id)
             room.session = recorder.Session(room.guild_id, found.name if found else str(room.id))
@@ -499,7 +517,6 @@ class Hub:
             await say(interaction, "الروم دا انتهى.", seconds=3)
             return
         actor = interaction.user
-        # استخراج العضو المستهدف من المنشن في الرسالة إن وُجد (للسماح للأدمن بالرد نيابة عنه)
         target_id = actor.id
         if interaction.message and interaction.message.mentions:
             target_id = interaction.message.mentions[0].id
@@ -566,13 +583,13 @@ class Hub:
     async def delete_room(self, room):
         if self.rooms.pop(room.id, None) is None:
             return
-        if room.session:                          # نوقف ونحفظ قبل ما البوت يطلع
+        if room.session:
             guild = room.bot.get_guild(room.guild_id)
             recorder.halt(room.session, guild.voice_client if guild else None)
             self.save_segment(room)
             room.session.allowed.clear()
         channel = self.parent.get_channel(room.id)
-        if channel:                               # the channel goes first: fast
+        if channel:
             try:
                 await channel.delete(reason="empty room")
             except discord.HTTPException as exc:
@@ -584,13 +601,13 @@ class Hub:
     async def voice_changed(self, member, before, after):
         key = (member.guild.id, member.id)
         if key in self.muted and after and after.id not in self.rooms:
-            self.muted.discard(key)               # don't leave people muted elsewhere
+            self.muted.discard(key)
             spawn(member.edit(mute=False))
         if member.bot:
             return
         room = self.rooms.get(before.id) if before else None
         if room:
-            if room.session:          # ما رد وطلع: نسألو تاني لمن يرجع
+            if room.session:
                 room.session.asked.pop(member.id, None)
             people = humans(before)
             if not people:
@@ -636,7 +653,6 @@ class Hub:
                 continue
             if room.panel_on and time.monotonic() - room.last_full >= PANEL_RESEND_SECONDS:
                 spawn(self.render(room, resend=True))
-        # rooms left behind by a restart: empty, and one of our bots has owner rights on them
         ours = {bot.user.id for bot in self.workers if bot.user}
         for guild in self.parent.guilds:
             for channel in list(guild.voice_channels):
@@ -741,7 +757,7 @@ class Hub:
         return True
 
     async def log_track(self, channel, track, slot, requester):
-        target = self.parent.get_channel(settings().get(str(channel.guild.id)) or 0)
+        target = self.log_channel("music", channel.guild.id)
         if not target:
             return
         embed = discord.Embed(title="سجل تشغيل الصوت", color=COLOR)
@@ -1139,6 +1155,7 @@ class ConsentView(discord.ui.View):
             can_decide = (
                 interaction.user.id == self.member_id
                 or self.hub.is_admin(self.room.guild_id, interaction.user.id)
+                or (interaction.guild and interaction.user.guild_permissions.administrator)
             )
             if not can_decide:
                 await say(interaction, "السؤال دا ما ليك (للعضو أو الأدمن فقط).", seconds=3)
@@ -1193,7 +1210,7 @@ class TextModal(discord.ui.Modal):
             else:
                 await say(interaction, "اكتب رقم من 0 لي 99.")
         else:
-            target = hub.parent.get_channel(settings().get(f"admin{room.guild_id}") or 0)
+            target = hub.log_channel("admin", room.guild_id)
             if not target:
                 await say(interaction, f"الإدارة لسه ما حددت قناة ({PREFIX}لوق ادارة).")
                 return
@@ -1216,7 +1233,11 @@ class RecordPanel(discord.ui.View):
 
     async def show(self, interaction):
         hub = self.hub
-        rooms = [r for r in hub.rooms.values() if hub.is_admin(r.guild_id, interaction.user.id)][:25]
+        rooms = [
+            r for r in hub.rooms.values()
+            if hub.is_admin(r.guild_id, interaction.user.id)
+            or (interaction.guild and interaction.user.guild_permissions.administrator)
+        ][:25]
         if not rooms:
             await say(interaction, "ما في روم شغال عندك صلاحية عليه (للأدمن بس).", seconds=6)
             return
@@ -1289,11 +1310,22 @@ async def run():
     async def set_log(ctx, kind: str = ""):
         gid = ctx.guild.id
         consent, debug = f"consent{gid}", f"debug{gid}"
-        keys = {"ميوزك": str(gid), "ادارة": f"admin{gid}", "موافقه": consent, "موافقة": consent,
-                "تسجيل": f"record{gid}", "ديبل": debug, "ديبلوق": debug}
+        keys = {
+            "ميوزك": (str(gid), "music_global"),
+            "ادارة": (f"admin{gid}", "admin_global"),
+            "موافقه": (consent, "consent_global"),
+            "موافقة": (consent, "consent_global"),
+            "تسجيل": (f"record{gid}", "record_global"),
+            "ديبل": (debug, "debug_global"),
+            "ديبلوق": (debug, "debug_global"),
+        }
         if kind in keys:
-            save_setting(keys[kind], ctx.channel.id)
-            await ctx.reply(f"تم تحديد قناة السجل: {ctx.channel.mention}", delete_after=8)
+            guild_key, global_key = keys[kind]
+            save_setting(guild_key, ctx.channel.id)
+            save_setting(global_key, ctx.channel.id)
+            await ctx.reply(
+                f"تم تحديد قناة السجل ({kind}): {ctx.channel.mention} (ومفعّلة كـ fallback للسيرفرين).",
+                delete_after=10)
 
     async def send_debug(guild_id, embed):
         for guild in parent.guilds:
