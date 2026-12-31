@@ -21,6 +21,7 @@ CREATOR_2 = int(os.getenv("CREATOR_CHANNEL_ID_2", "1588109783070679250"))
 CATEGORY_1 = int(os.getenv("CATEGORY_ID_1", "0") or "0")
 CATEGORY_2 = int(os.getenv("CATEGORY_ID_2", "0") or "0")
 LADY_ROLE_NAMES = ("lady", "lady verified")
+STREAM_URL = os.getenv("BOT_STREAM_URL", "https://twitch.tv/sudanship").strip() or "https://twitch.tv/sudanship"
 PREFIX = (os.getenv("HUB_PREFIX") or "!").strip() or "!"
 SETTINGS_FILE = os.getenv("MUSIC_LOG_FILE", "/tmp/sudanship_music_log.json").strip()
 NAME = "sudanship | Music"
@@ -101,11 +102,17 @@ def worker_nick(slot):
     return f"Bot {slot}"[:32]
 
 
-def member_avatar_url(guild, member, size=256):
+def stream_activity(slot):
+    label = "Control" if slot == 0 else f"Bot {slot}"
+    return discord.Streaming(name=label, url=STREAM_URL)
+
+
+def member_display_info(guild, member, size=256):
     guild_member = guild.get_member(member.id) if guild else None
     target = guild_member or member
     asset = target.guild_avatar or target.display_avatar
-    return asset.with_format("png").with_size(size).url
+    url = asset.with_format("png").with_size(size).url
+    return target.display_name[:32], url
 
 
 # ---------------------------------------------------------------- private replies
@@ -167,18 +174,25 @@ class MusicBot(commands.Bot):
         parent = slot == 0
         intents.members = parent
         intents.message_content = parent
-        super().__init__(command_prefix=PREFIX, intents=intents, chunk_guilds_at_startup=parent)
+        super().__init__(
+            command_prefix=PREFIX,
+            intents=intents,
+            chunk_guilds_at_startup=parent,
+            activity=stream_activity(slot),
+        )
         self.hub, self.slot = hub, slot
         self.player = Player()
         self.busy = False
+        self.base_avatar = None
         self.voice_lock, self.identity_lock = asyncio.Lock(), asyncio.Lock()
 
     async def on_ready(self):
         if not discord.opus.is_loaded():
             discord.opus.load_opus(ctypes.util.find_library("opus") or "libopus.so.0")
         print(f"[READY] {self.user} | slot={self.slot}", flush=True)
+        await self.change_presence(activity=stream_activity(self.slot), status=discord.Status.online)
         if self.slot > 0:
-            spawn(self.hub.apply_worker_nicks(self))
+            spawn(self.hub.initialize_worker_identity(self))
         if self.slot == 0:
             self.add_view(RecordPanel(self.hub))
             self.hub.start_sweeper()
@@ -391,7 +405,10 @@ class Hub:
         ]
         return random.choice(available) if available else None
 
-    async def apply_worker_nicks(self, bot):
+    async def initialize_worker_identity(self, bot):
+        if bot.user and bot.base_avatar is None:
+            url = bot.user.display_avatar.with_format("png").with_size(256).url
+            bot.base_avatar = await thread(download, url)
         nick = worker_nick(bot.slot)
         async with bot.identity_lock:
             for guild in list(bot.guilds):
@@ -399,7 +416,7 @@ class Hub:
 
     async def stage_workers_in_creator(self):
         await asyncio.sleep(2)
-        ordered = sorted(self.workers, key=lambda b: b.slot)[:10]
+        ordered = sorted(self.workers, key=lambda b: b.slot)
         for bot in ordered:
             if bot.busy or not bot.is_ready():
                 continue
@@ -411,6 +428,8 @@ class Hub:
     async def return_worker_to_creator(self, bot, guild_id):
         if bot.busy:
             return
+        await self.reset_identity(bot, guild_id)
+        await bot.change_presence(activity=stream_activity(bot.slot), status=discord.Status.online)
         creator = bot.get_channel(CREATOR_1)
         if creator:
             await bot.join(creator)
@@ -479,12 +498,14 @@ class Hub:
     async def set_identity(self, room, member):
         bot = room.bot
         guild = bot.get_guild(room.guild_id)
-        url = member_avatar_url(guild, member, size=256)
+        owner_name, url = member_display_info(guild, member, size=256)
         data = await thread(download, url)
         async with bot.identity_lock:
             if self.rooms.get(room.id) is not room:
                 return
-            await self.edit_me(bot, room.guild_id, nick=worker_nick(bot.slot))
+            if bot.user and bot.base_avatar is None:
+                bot.base_avatar = await thread(download, bot.user.display_avatar.with_format("png").with_size(256).url)
+            await self.edit_me(bot, room.guild_id, nick=owner_name)
             if data:
                 await self.edit_me(bot, room.guild_id, avatar=data)
 
@@ -500,7 +521,8 @@ class Hub:
         async with bot.identity_lock:
             if not bot.busy:
                 await self.edit_me(bot, guild_id, nick=worker_nick(bot.slot))
-                await self.edit_me(bot, guild_id, avatar=None)
+                if bot.base_avatar:
+                    await self.edit_me(bot, guild_id, avatar=bot.base_avatar)
 
     def is_admin(self, guild_id, user_id):
         guild = self.parent.get_guild(guild_id)
@@ -584,7 +606,6 @@ class Hub:
                 report("حذف الروم", exc, room.guild_id)
         await room.bot.leave(room.guild_id)
         room.bot.busy = False
-        spawn(self.reset_identity(room.bot, room.guild_id))
         spawn(self.return_worker_to_creator(room.bot, room.guild_id))
 
     async def voice_changed(self, member, before, after):
@@ -628,6 +649,7 @@ class Hub:
         if old:
             await channel.set_permissions(old, overwrite=None)
         await channel.set_permissions(new_owner, overwrite=overwrite_for_owner())
+        spawn(self.set_identity(room, new_owner))
 
     # ---- background checks (parent only)
     def start_sweeper(self):
@@ -666,7 +688,7 @@ class Hub:
                 await creator.connect(timeout=20, reconnect=True)
             except Exception as exc:
                 report("دخول بوت التحكم", exc, creator.guild.id)
-        for bot in sorted(self.workers, key=lambda b: b.slot)[:10]:
+        for bot in sorted(self.workers, key=lambda b: b.slot):
             if bot.busy or not bot.is_ready():
                 continue
             worker_creator = bot.get_channel(CREATOR_1)
@@ -697,7 +719,7 @@ class Hub:
                 return
             people = humans(members_channel)
             avatars = await asyncio.gather(*[
-                thread(download, member_avatar_url(members_channel.guild, m, size=64))
+                thread(download, member_display_info(members_channel.guild, m, size=64)[1])
                 for m in people])
             player = room.bot.player
             voice = channel.guild.voice_client
@@ -911,7 +933,7 @@ async def room_action(hub, room, action, interaction):
         owner = interaction.guild.get_member(room.owner_id)
         embed = discord.Embed(title=channel.name, color=COLOR)
         if owner:
-            embed.set_author(name=owner.display_name, icon_url=member_avatar_url(interaction.guild, owner, size=64))
+            embed.set_author(name=owner.display_name, icon_url=member_display_info(interaction.guild, owner, size=64)[1])
         embed.add_field(name="الأعضاء", value=str(len(humans(hub.parent.get_channel(room.id)))))
         embed.add_field(name="الحالة",
                         value=f"{'مقفول' if room.locked else 'مفتوح'} - "
@@ -924,9 +946,7 @@ async def room_action(hub, room, action, interaction):
         return
     elif action == "reset_avatar":
         bot = room.bot
-        async with bot.identity_lock:
-            await hub.edit_me(bot, room.guild_id, nick=worker_nick(bot.slot))
-            await hub.edit_me(bot, room.guild_id, avatar=None)
+        await hub.reset_identity(bot, room.guild_id)
         await bot.rejoin(bot.get_channel(room.id))
         text = "رجع شكل البوت الأصلي."
     else:
@@ -1252,10 +1272,13 @@ def admin_only():
 
 async def run():
     parent_token = os.getenv("PARENT_TOKEN", "").strip()
-    tokens = [(os.getenv("CHILD_TOKEN") or os.getenv("CHILD_TOKEN_1") or "").strip()]
-    tokens += [os.getenv(f"CHILD_TOKEN_{i}", "").strip()
-               for i in range(2, int(os.getenv("HUB_BOT_COUNT", "10")) + 1)]
-    if not parent_token or not any(tokens):
+    worker_tokens = [
+        (slot, os.getenv(f"CHILD_TOKEN_{slot}", "").strip() if slot > 1
+         else (os.getenv("CHILD_TOKEN") or os.getenv("CHILD_TOKEN_1") or "").strip())
+        for slot in range(1, int(os.getenv("HUB_BOT_COUNT", "10")) + 1)
+    ]
+    worker_tokens = [(slot, token) for slot, token in worker_tokens if token]
+    if not parent_token or not worker_tokens:
         raise RuntimeError("PARENT_TOKEN and CHILD_TOKEN must be set")
     hub = Hub()
     hub.parent = parent = MusicBot(hub, 0)
@@ -1309,6 +1332,8 @@ async def run():
 
     debuglog.setup(asyncio.get_running_loop(), send_debug)
 
-    hub.workers = [MusicBot(hub, slot) for slot, token in enumerate(tokens, 1) if token]
-    bots = [(parent, parent_token)] + [(hub.workers[i], t) for i, t in enumerate(filter(None, tokens))]
+    hub.workers = [MusicBot(hub, slot) for slot, _ in worker_tokens]
+    bots = [(parent, parent_token)] + [
+        (bot, token) for bot, (_, token) in zip(hub.workers, worker_tokens)
+    ]
     await asyncio.gather(*[keep_running(bot, token, i * 1.2) for i, (bot, token) in enumerate(bots)])
