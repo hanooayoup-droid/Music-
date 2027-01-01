@@ -1,11 +1,15 @@
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import ctypes.util
 import hashlib
 import io
 import json
 import os
 import random
+import re
+import tempfile
 import time
+import urllib.parse
 import urllib.request
 
 import discord
@@ -40,7 +44,7 @@ DEFAULT_YT_COOKIES = (
     "AMVnvojbj8hShUisLnNoHvPonVXwNOOm7-Oio_c6hTs8Insc0Zlk1aKdYYVoAESbuwQB1hepKgBKY4uEr1hmt8bxgcm_yEwV3Lg\n"
     ".youtube.com\tTRUE\t/\tTRUE\t1806350326\t__Secure-BUCKET\tCJsE\n"
 )
-DEFAULT_SEARCH_ENGINES = "yt,sc"
+DEFAULT_SEARCH_ENGINES = "yt,sc,sp"
 DEFAULT_SLOT_COORDS = (
     "0.0949,0.498,0.094;0.1648,0.498,0.094;"
     "0.2801,0.498,0.094;0.3496,0.498,0.094;"
@@ -94,8 +98,11 @@ BUNDLED_TOKEN_PARTS = [
     ["MTU4ODMwNzg1MzIxMzQ0MjEzMA", ".GheSzz.", "3R3SPIJZR-uc-aFv51WhO35EIgCYN_Fi4s1ErI"],
 ]
 
+_COOKIE_FILE_PATH = None
+
 
 def hydrate_env_config():
+    global _COOKIE_FILE_PATH
     if not os.getenv("YT_COOKIES"):
         os.environ["YT_COOKIES"] = DEFAULT_YT_COOKIES
     if not os.getenv("MUSIC_SEARCH_ENGINES"):
@@ -103,11 +110,168 @@ def hydrate_env_config():
     if not os.getenv("HUB_SLOT_COORDS"):
         os.environ["HUB_SLOT_COORDS"] = DEFAULT_SLOT_COORDS
 
+    cookie_file = (os.getenv("YT_COOKIES_FILE") or "").strip()
+    cookie_raw = (os.getenv("YT_COOKIES") or "").strip()
+    if cookie_file and os.path.isfile(cookie_file):
+        _COOKIE_FILE_PATH = cookie_file
+    elif cookie_raw:
+        if os.path.isfile(cookie_raw):
+            _COOKIE_FILE_PATH = cookie_raw
+        else:
+            fd, path = tempfile.mkstemp(prefix="yt_cookies_", suffix=".txt")
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(cookie_raw)
+            _COOKIE_FILE_PATH = path
+            os.environ["YT_COOKIES_FILE"] = path
+
 
 hydrate_env_config()
 
 _images = {}
 _tasks = set()
+_SEARCH_CACHE = {}
+_SEARCH_TTL = 180.0
+
+SPOTIFY_URL_RE = re.compile(
+    r"https?://open\.spotify\.com/(?:intl-[a-z]{2}/)?(track|album|playlist)/([A-Za-z0-9]+)"
+)
+
+
+def is_spotify_url(text: str) -> bool:
+    return bool(SPOTIFY_URL_RE.search((text or "").strip()))
+
+
+def _fetch_json(url: str, timeout: float = 3.0):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="ignore"))
+
+
+def _spotify_meta_sync(query_or_url: str) -> list[dict]:
+    out = []
+    match = SPOTIFY_URL_RE.search(query_or_url.strip())
+    if match:
+        kind, item_id = match.group(1), match.group(2)
+        clean_url = f"https://open.spotify.com/{kind}/{item_id}"
+        try:
+            data = _fetch_json(
+                f"https://open.spotify.com/oembed?url={urllib.parse.quote(clean_url)}",
+                timeout=2.5,
+            )
+            title = (data.get("title") or f"Spotify {kind}").strip()
+            out.append({
+                "title": title,
+                "uploader": "Spotify",
+                "duration": 0,
+                "source": "sp",
+                "url": clean_url,
+                "thumbnail": data.get("thumbnail_url"),
+                "query": title,
+            })
+        except Exception:
+            out.append({
+                "title": f"Spotify {kind} ({item_id})",
+                "uploader": "Spotify",
+                "duration": 0,
+                "source": "sp",
+                "url": clean_url,
+                "thumbnail": None,
+                "query": f"Spotify {kind} {item_id}",
+            })
+        return out
+
+    try:
+        q = urllib.parse.quote(query_or_url.strip())
+        data = _fetch_json(f"https://itunes.apple.com/search?term={q}&media=music&limit=5", timeout=2.5)
+        for item in data.get("results", [])[:5]:
+            track = item.get("trackName") or ""
+            artist = item.get("artistName") or "Spotify"
+            if not track:
+                continue
+            full_title = f"{track} - {artist}"
+            out.append({
+                "title": full_title,
+                "uploader": artist,
+                "duration": int((item.get("trackTimeMillis") or 0) / 1000),
+                "source": "sp",
+                "url": item.get("trackViewUrl") or "https://open.spotify.com",
+                "thumbnail": item.get("artworkUrl100"),
+                "query": full_title,
+            })
+    except Exception:
+        pass
+    return out
+
+
+def _normalize_track(item: dict, default_source: str) -> dict:
+    title = (item.get("title") or "بدون عنوان").strip()
+    return {
+        "title": title,
+        "uploader": (item.get("uploader") or item.get("channel") or default_source.upper()).strip(),
+        "duration": int(item.get("duration") or 0),
+        "source": item.get("source") or default_source,
+        "url": item.get("url") or item.get("webpage_url") or "",
+        "thumbnail": item.get("thumbnail"),
+        "query": item.get("query") or title,
+    }
+
+
+def fast_multi_search(query: str) -> list[dict]:
+    q = (query or "").strip()
+    if not q:
+        return []
+
+    now = time.monotonic()
+    cached = _SEARCH_CACHE.get(q.lower())
+    if cached and (now - cached[0]) < _SEARCH_TTL:
+        return list(cached[1])
+
+    tracks: list[dict] = []
+
+    if is_spotify_url(q):
+        sp_items = _spotify_meta_sync(q)
+        tracks.extend(sp_items)
+        lookup_q = sp_items[0]["title"] if sp_items else q
+        try:
+            yt_sc = search.search(lookup_q) or []
+            for t in yt_sc[:8]:
+                tracks.append(_normalize_track(t, t.get("source") or "yt"))
+        except Exception:
+            pass
+    else:
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_main = ex.submit(search.search, q)
+            f_sp = ex.submit(_spotify_meta_sync, q)
+            try:
+                main_res = f_main.result(timeout=4.5) or []
+                for t in main_res[:14]:
+                    tracks.append(_normalize_track(t, t.get("source") or "yt"))
+            except Exception:
+                pass
+            try:
+                sp_res = f_sp.result(timeout=3.0) or []
+                tracks.extend(sp_res[:4])
+            except Exception:
+                pass
+
+    deduped: list[dict] = []
+    seen = set()
+    for t in tracks:
+        key = re.sub(r"\W+", "", (t.get("title") or "").lower())
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        deduped.append(t)
+
+    deduped = deduped[:20]
+    if len(_SEARCH_CACHE) > 250:
+        _SEARCH_CACHE.clear()
+    _SEARCH_CACHE[q.lower()] = (now, deduped)
+    return list(deduped)
+
+
+def _source_tag(src: str) -> str:
+    return {"yt": "YT", "sc": "SC", "sp": "SP"}.get((src or "").lower(), "WEB")
 
 
 def spawn(coroutine):
@@ -188,13 +352,16 @@ def clock(seconds):
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
+def bot_label(slot):
+    return "Control" if slot == 0 else "BOT"
+
+
 def worker_nick(_slot=None):
     return "BOT"
 
 
 def stream_activity(slot):
-    label = "Control" if slot == 0 else "BOT"
-    return discord.Streaming(name=label, url=STREAM_URL)
+    return discord.Streaming(name=bot_label(slot), url=STREAM_URL)
 
 
 def member_display_info(guild, member, size=256):
@@ -270,6 +437,8 @@ class MusicBot(commands.Bot):
         self.hub, self.slot = hub, slot
         self.player = Player()
         self.busy = False
+        self.locked_channel_id = None
+        self.guarded = True
         self.base_avatar = None
         self.last_avatar_hash = None
         self.avatar_cooldown_until = 0.0
@@ -278,7 +447,7 @@ class MusicBot(commands.Bot):
     async def on_ready(self):
         if not discord.opus.is_loaded():
             discord.opus.load_opus(ctypes.util.find_library("opus") or "libopus.so.0")
-        print(f"[READY] {self.user} | slot={self.slot}", flush=True)
+        print(f"[READY] {self.user} | label={bot_label(self.slot)} | slot={self.slot}", flush=True)
         await self.change_presence(activity=stream_activity(self.slot), status=discord.Status.online)
         if self.slot > 0:
             spawn(self.hub.initialize_worker_identity(self))
@@ -299,6 +468,33 @@ class MusicBot(commands.Bot):
     async def on_voice_state_update(self, member, before, after):
         if self.slot == 0 and before.channel != after.channel:
             await self.hub.voice_changed(member, before.channel, after.channel)
+        if self.user and member.id == self.user.id and self.guarded and self.locked_channel_id:
+            if after.channel is None or after.channel.id != self.locked_channel_id:
+                target = self.get_channel(self.locked_channel_id)
+                if isinstance(target, discord.VoiceChannel):
+                    spawn(self.enforce_voice_lock(target))
+
+    async def enforce_voice_lock(self, target):
+        async with self.voice_lock:
+            if not self.guarded or self.locked_channel_id != target.id:
+                return
+            guild = self.get_guild(target.guild.id)
+            channel = guild.get_channel(target.id) if guild else None
+            if not isinstance(channel, discord.VoiceChannel):
+                return
+            for _ in range(3):
+                vc = guild.voice_client
+                try:
+                    if vc and vc.is_connected():
+                        if vc.channel.id != channel.id:
+                            await vc.move_to(channel)
+                        return
+                    if vc:
+                        await vc.disconnect(force=True)
+                    await channel.connect(timeout=15, reconnect=True)
+                    return
+                except Exception:
+                    await asyncio.sleep(0.25)
 
     async def join(self, channel):
         async with self.voice_lock:
@@ -306,6 +502,8 @@ class MusicBot(commands.Bot):
             target = guild.get_channel(channel.id) if guild else None
             if not target:
                 return None
+            self.locked_channel_id = target.id
+            self.guarded = True
             for _ in (1, 2):
                 voice = guild.voice_client
                 try:
@@ -317,13 +515,15 @@ class MusicBot(commands.Bot):
                         await voice.disconnect(force=True)
                     return await target.connect(timeout=20, reconnect=True)
                 except Exception as exc:
-                    report(f"دخول الفويس (بوت #{self.slot})", exc, channel.guild.id)
+                    report(f"دخول الفويس ({bot_label(self.slot)} #{self.slot})", exc, channel.guild.id)
                     if guild.voice_client:
                         await guild.voice_client.disconnect(force=True)
                     await asyncio.sleep(2)
             return None
 
     async def leave(self, guild_id):
+        self.guarded = False
+        self.locked_channel_id = None
         self.player = Player()
         guild = self.get_guild(guild_id)
         if guild and guild.voice_client:
@@ -352,7 +552,7 @@ class MusicBot(commands.Bot):
             found, stream, agent = await thread(search.resolve, track)
             cover = await thread(download, found.get("thumbnail"))
         except Exception as exc:
-            report(f"تشغيل أغنية (بوت #{self.slot})", exc, room.guild_id)
+            report(f"تشغيل أغنية ({bot_label(self.slot)} #{self.slot})", exc, room.guild_id)
             if generation == player.generation and player.queue and failures < 2:
                 return await self.play(room, player.queue.pop(0), requester, remember, failures + 1)
             return False
@@ -366,7 +566,7 @@ class MusicBot(commands.Bot):
 
         def after(error):
             if error:
-                report(f"الصوت (بوت #{self.slot})", error, room.guild_id)
+                report(f"الصوت ({bot_label(self.slot)} #{self.slot})", error, room.guild_id)
             if generation == player.generation and player is self.player:
                 try:
                     asyncio.run_coroutine_threadsafe(self.finished(room, generation), self.loop)
@@ -526,6 +726,8 @@ class Hub:
                 name=member.display_name[:100], category=category, overwrites=overwrites,
                 bitrate=int(guild.bitrate_limit), reason=f"room for {member}")
             room = self.rooms[channel.id] = Room(channel, member.id, bot, ladies_only=ladies_only)
+            bot.locked_channel_id = channel.id
+            bot.guarded = True
             try:
                 await member.move_to(channel)
             except discord.HTTPException:
@@ -536,6 +738,8 @@ class Hub:
         except Exception:
             if bot and not room:
                 bot.busy = False
+                bot.guarded = False
+                bot.locked_channel_id = None
             raise
         finally:
             self.creating.discard(member.id)
@@ -680,6 +884,8 @@ class Hub:
     async def delete_room(self, room):
         if self.rooms.pop(room.id, None) is None:
             return
+        room.bot.guarded = False
+        room.bot.locked_channel_id = None
         if room.session:
             guild = room.bot.get_guild(room.guild_id)
             recorder.halt(room.session, guild.voice_client if guild else None)
@@ -717,6 +923,8 @@ class Hub:
                 spawn(self.create_room(member, after))
             elif after.id in self.rooms:
                 active_room = self.rooms[after.id]
+                active_room.bot.locked_channel_id = active_room.id
+                active_room.bot.guarded = True
                 self.activate_recording(active_room, member)
                 self.refresh(active_room)
 
@@ -732,6 +940,22 @@ class Hub:
         if not self.sweeper:
             self.sweeper = spawn(self.sweep())
             spawn(self.record_loop())
+            spawn(self.voice_guard_loop())
+
+    async def voice_guard_loop(self):
+        while not self.parent.is_closed():
+            await asyncio.sleep(1.2)
+            for room in list(self.rooms.values()):
+                bot = room.bot
+                if not bot.guarded or not bot.locked_channel_id:
+                    continue
+                guild = bot.get_guild(room.guild_id)
+                target = guild.get_channel(bot.locked_channel_id) if guild else None
+                if not isinstance(target, discord.VoiceChannel):
+                    continue
+                vc = guild.voice_client
+                if not vc or not vc.is_connected() or (vc.channel and vc.channel.id != target.id):
+                    spawn(bot.enforce_voice_lock(target))
 
     async def sweep(self):
         await asyncio.sleep(15)
@@ -841,7 +1065,7 @@ class Hub:
         embed = discord.Embed(title="سجل تشغيل الصوت", color=COLOR)
         embed.add_field(name="المقطع", value=track["title"][:1000], inline=False)
         embed.add_field(name="بواسطة", value=requester.mention if requester else "تلقائي")
-        embed.add_field(name="البوت", value=f"خانة #{slot}")
+        embed.add_field(name="البوت", value=f"{bot_label(slot)} #{slot}")
         embed.add_field(name="الروم", value=channel.name)
         embed.add_field(name="المصدر", value={
             "yt": "يوتيوب", "sc": "ساوند كلاود", "sp": "سبوتيفاي (شغالة من يوتيوب/ساوند كلاود)",
@@ -1155,8 +1379,8 @@ class SongPicker(discord.ui.View):
         icon = emoji_for(hub, guild, "music", ["music"], "🎵")
         self.select = discord.ui.Select(placeholder="اختر الأغنية", options=[
             discord.SelectOption(
-                label=t["title"][:100] or "بدون عنوان", value=str(i), emoji=icon,
-                description=f"{t['uploader'][:80]} • {clock(t['duration'])}"[:100])
+                label=f"{i + 1}. {t['title']}"[:100] or "بدون عنوان", value=str(i), emoji=icon,
+                description=f"[{_source_tag(t.get('source'))}] {t['uploader'][:68]} • {clock(t['duration'])}"[:100])
             for i, t in enumerate(tracks[:25])])
         self.select.callback = self.chosen
         self.add_item(self.select)
@@ -1167,8 +1391,13 @@ class SongPicker(discord.ui.View):
             return
         await interaction.response.edit_message(content="جاري التشغيل...", view=None)
         index = int(self.select.values[0])
+        chosen_track = self.tracks[index]
+        if chosen_track.get("source") == "sp" and "open.spotify.com" in (chosen_track.get("url") or ""):
+            fallback = next((t for t in self.tracks[index + 1:] if t.get("source") != "sp"), None)
+            if fallback:
+                chosen_track = fallback
         text = await start_song(self.hub, self.room, interaction.user,
-                                self.tracks[index], self.tracks[index + 1:])
+                                chosen_track, self.tracks[index + 1:])
         await interaction.edit_original_response(content=text, delete_after=3)
 
 
@@ -1234,11 +1463,12 @@ class TextModal(discord.ui.Modal):
         value = self.field.value.strip()
         channel = interaction.channel
         if action == "search":
-            results = await thread(search.search, value)
+            results = await thread(fast_multi_search, value)
             if not results:
                 await say(interaction, "ما لقيت نتايج.")
-            elif search.is_url(value):
-                text = await start_song(hub, room, interaction.user, results[0], [])
+            elif search.is_url(value) or is_spotify_url(value):
+                playable = next((t for t in results if t.get("source") != "sp"), results[0])
+                text = await start_song(hub, room, interaction.user, playable, [])
                 await say(interaction, text, seconds=3)
             else:
                 await interaction.followup.send(
@@ -1300,7 +1530,7 @@ class RoomPicker(discord.ui.View):
             name = channel.name if channel else str(room.id)
             count = len(humans(channel)) if channel else 0
             options.append(discord.SelectOption(
-                label=f"بوت #{room.bot.slot} | {name}"[:100], value=str(room.id),
+                label=f"{bot_label(room.bot.slot)} #{room.bot.slot} | {name}"[:100], value=str(room.id),
                 description=f"{count} في الروم | الكود {room.id}"[:100]))
         self.select = discord.ui.Select(placeholder="البوتات الشغالة", options=options)
         self.select.callback = self.chosen
@@ -1325,7 +1555,7 @@ async def keep_running(bot, token, delay):
     try:
         await bot.start(token)
     except discord.LoginFailure as exc:
-        report(f"تسجيل دخول البوت #{bot.slot}", exc)
+        report(f"تسجيل دخول {bot_label(bot.slot)} #{bot.slot}", exc)
         print(f"[LOGIN FAILED] slot={bot.slot}: {exc}", flush=True)
 
 
