@@ -391,17 +391,31 @@ async def think(interaction):
 
 class Source(discord.PCMVolumeTransformer):
     def __init__(self, stream, agent, position, volume):
-        before = ("-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 "
-                  "-reconnect_delay_max 5 -multiple_requests 1 -rw_timeout 15000000 "
-                  "-probesize 1M -analyzeduration 2000000 -thread_queue_size 4096")
+        before = (
+            "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_on_network_error 1 "
+            "-reconnect_delay_max 3 -multiple_requests 1 -rw_timeout 12000000 "
+            "-probesize 1M -analyzeduration 1500000 -thread_queue_size 4096"
+        )
         if agent:
             before += f' -user_agent "{agent}"'
         if position:
             before += f" -ss {position:.0f}"
-        super().__init__(discord.FFmpegPCMAudio(
-            stream, before_options=before,
-            options='-vn -loglevel error -ar 48000 -ac 2 -af "aresample=async=1:first_pts=0"'
-            ), volume=volume)
+        # مسار عالي واضح ونظيف بدون شخشة (إزالة الضجيج المنخفض + رفع الوضوح والهاي باعتدال)
+        audio_filter = (
+            "aresample=async=1:first_pts=0,"
+            "highpass=f=32,"
+            "equalizer=f=3200:t=q:w=1.2:g=2.0,"
+            "treble=g=3.2:f=8500,"
+            "alimiter=limit=0.92:attack=5:release=50"
+        )
+        super().__init__(
+            discord.FFmpegPCMAudio(
+                stream,
+                before_options=before,
+                options=f'-vn -loglevel error -ar 48000 -ac 2 -af "{audio_filter}"',
+            ),
+            volume=volume,
+        )
         self.offset, self.frames = position, 0
 
     def read(self):
@@ -437,7 +451,7 @@ class MusicBot(commands.Bot):
         self.hub, self.slot = hub, slot
         self.player = Player()
         self.busy = False
-        self.locked_channel_id = None
+        self.locked_channel_id = CREATOR_1 if slot == 0 else None
         self.guarded = True
         self.base_avatar = None
         self.last_avatar_hash = None
@@ -449,7 +463,12 @@ class MusicBot(commands.Bot):
             discord.opus.load_opus(ctypes.util.find_library("opus") or "libopus.so.0")
         print(f"[READY] {self.user} | label={bot_label(self.slot)} | slot={self.slot}", flush=True)
         await self.change_presence(activity=stream_activity(self.slot), status=discord.Status.online)
-        if self.slot > 0:
+        if self.slot == 0:
+            spawn(self.hub.initialize_parent_identity(self))
+            creator = self.get_channel(CREATOR_1)
+            if isinstance(creator, discord.VoiceChannel):
+                spawn(self.enforce_voice_lock(creator))
+        else:
             spawn(self.hub.initialize_worker_identity(self))
         if self.slot == 0:
             self.add_view(RecordPanel(self.hub))
@@ -468,33 +487,35 @@ class MusicBot(commands.Bot):
     async def on_voice_state_update(self, member, before, after):
         if self.slot == 0 and before.channel != after.channel:
             await self.hub.voice_changed(member, before.channel, after.channel)
-        if self.user and member.id == self.user.id and self.guarded and self.locked_channel_id:
-            if after.channel is None or after.channel.id != self.locked_channel_id:
-                target = self.get_channel(self.locked_channel_id)
+        if self.user and member.id == self.user.id:
+            lock_id = CREATOR_1 if self.slot == 0 else self.locked_channel_id
+            if self.guarded and lock_id and (after.channel is None or after.channel.id != lock_id):
+                target = self.get_channel(lock_id)
                 if isinstance(target, discord.VoiceChannel):
                     spawn(self.enforce_voice_lock(target))
 
     async def enforce_voice_lock(self, target):
         async with self.voice_lock:
-            if not self.guarded or self.locked_channel_id != target.id:
+            lock_id = CREATOR_1 if self.slot == 0 else self.locked_channel_id
+            if not self.guarded or lock_id != target.id:
                 return
             guild = self.get_guild(target.guild.id)
             channel = guild.get_channel(target.id) if guild else None
             if not isinstance(channel, discord.VoiceChannel):
                 return
-            for _ in range(3):
+            for attempt in range(4):
                 vc = guild.voice_client
                 try:
                     if vc and vc.is_connected():
-                        if vc.channel.id != channel.id:
+                        if vc.channel and vc.channel.id != channel.id:
                             await vc.move_to(channel)
                         return
                     if vc:
                         await vc.disconnect(force=True)
-                    await channel.connect(timeout=15, reconnect=True)
+                    await channel.connect(timeout=8, reconnect=True)
                     return
                 except Exception:
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(0.12 * (attempt + 1))
 
     async def join(self, channel):
         async with self.voice_lock:
@@ -502,26 +523,33 @@ class MusicBot(commands.Bot):
             target = guild.get_channel(channel.id) if guild else None
             if not target:
                 return None
-            self.locked_channel_id = target.id
+            if self.slot > 0:
+                self.locked_channel_id = target.id
             self.guarded = True
             for _ in (1, 2):
                 voice = guild.voice_client
                 try:
                     if voice and voice.is_connected():
-                        if voice.channel.id != target.id:
+                        if voice.channel and voice.channel.id != target.id:
                             await voice.move_to(target)
                         return voice
                     if voice:
                         await voice.disconnect(force=True)
-                    return await target.connect(timeout=20, reconnect=True)
+                    return await target.connect(timeout=15, reconnect=True)
                 except Exception as exc:
                     report(f"دخول الفويس ({bot_label(self.slot)} #{self.slot})", exc, channel.guild.id)
                     if guild.voice_client:
                         await guild.voice_client.disconnect(force=True)
-                    await asyncio.sleep(2)
+                    await asyncio.sleep(0.8)
             return None
 
     async def leave(self, guild_id):
+        # البوت الأب (Control) لا يغادر الروم أبداً
+        if self.slot == 0:
+            creator = self.get_channel(CREATOR_1)
+            if isinstance(creator, discord.VoiceChannel):
+                spawn(self.enforce_voice_lock(creator))
+            return
         self.guarded = False
         self.locked_channel_id = None
         self.player = Player()
@@ -537,7 +565,7 @@ class MusicBot(commands.Bot):
         voice = guild.voice_client if guild else None
         if voice and not voice.is_playing() and not voice.is_paused():
             await voice.disconnect(force=True)
-            await asyncio.sleep(1)
+            await asyncio.sleep(0.4)
             await self.join(channel)
 
     async def play(self, room, track, requester=None, remember=True, failures=0):
@@ -573,9 +601,9 @@ class MusicBot(commands.Bot):
                 except Exception as exc:
                     report("بعد نهاية الأغنية", exc, room.guild_id)
 
-        kbps = max(64, min(MAX_KBPS, (channel.bitrate or 96000) // 1000))
+        kbps = max(96, min(MAX_KBPS, (channel.bitrate or 96000) // 1000))
         voice.play(Source(stream, agent, 0, player.volume), after=after, bitrate=kbps,
-                   signal_type="music", fec=True, expected_packet_loss=0.03)
+                   signal_type="music", fec=True, expected_packet_loss=0.02)
         self.hub.refresh(room)
         spawn(self.hub.log_track(channel, found, self.slot, requester))
         return True
@@ -688,6 +716,14 @@ class Hub:
             if not bot.busy and bot.is_ready() and bot.get_guild(guild.id)
         ]
         return random.choice(available) if available else None
+
+    async def initialize_parent_identity(self, bot):
+        preset = await thread(load_bot_avatar_file)
+        if preset:
+            bot.base_avatar = preset
+        async with bot.identity_lock:
+            for guild in list(bot.guilds):
+                await self.edit_me(bot, guild.id, nick=bot_label(0))
 
     async def initialize_worker_identity(self, bot):
         preset = await thread(load_bot_avatar_file)
@@ -944,7 +980,12 @@ class Hub:
 
     async def voice_guard_loop(self):
         while not self.parent.is_closed():
-            await asyncio.sleep(1.2)
+            await asyncio.sleep(0.35)
+            creator = self.parent.get_channel(CREATOR_1)
+            if isinstance(creator, discord.VoiceChannel):
+                vc_parent = creator.guild.voice_client
+                if not vc_parent or not vc_parent.is_connected() or (vc_parent.channel and vc_parent.channel.id != creator.id):
+                    spawn(self.parent.enforce_voice_lock(creator))
             for room in list(self.rooms.values()):
                 bot = room.bot
                 if not bot.guarded or not bot.locked_channel_id:
@@ -983,11 +1024,10 @@ class Hub:
                        for target, value in channel.overwrites.items()):
                     await channel.delete(reason="room left after restart")
         creator = self.parent.get_channel(CREATOR_1)
-        if creator and not creator.guild.voice_client:
-            try:
-                await creator.connect(timeout=20, reconnect=True)
-            except Exception as exc:
-                report("دخول بوت التحكم", exc, creator.guild.id)
+        if isinstance(creator, discord.VoiceChannel):
+            vc = creator.guild.voice_client
+            if not vc or not vc.is_connected() or (vc.channel and vc.channel.id != creator.id):
+                spawn(self.parent.enforce_voice_lock(creator))
 
     def refresh(self, room, delay=1.0):
         if room.pending and not room.pending.done():
